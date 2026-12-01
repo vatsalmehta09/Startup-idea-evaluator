@@ -2,8 +2,8 @@ name: Update README Daily
 
 on:
   schedule:
-    # 08:30 IST (Asia/Kolkata, UTC+05:30) is 03:00 UTC
-    - cron: '0 3 * * *'
+    # 23:13 UTC = 04:43 IST (Asia/Kolkata)
+    - cron: '13 23 * * *'
   workflow_dispatch:
 
 permissions:
