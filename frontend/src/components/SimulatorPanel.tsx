@@ -122,8 +122,9 @@ export function SimulatorPanel({ report }: SimulatorPanelProps) {
             />
             <div className="grid grid-cols-2 gap-3 pt-1">
               <div className="space-y-1.5">
-                <label className="text-[13px] font-medium text-[var(--text)]">Monthly burn ($)</label>
+                <label htmlFor="sim-burn" className="text-[13px] font-medium text-[var(--text)]">Monthly burn ($)</label>
                 <Input
+                  id="sim-burn"
                   type="number"
                   min={0}
                   step={500}
@@ -133,8 +134,9 @@ export function SimulatorPanel({ report }: SimulatorPanelProps) {
                 />
               </div>
               <div className="space-y-1.5">
-                <label className="text-[13px] font-medium text-[var(--text)]">Starting cash ($)</label>
+                <label htmlFor="sim-cash" className="text-[13px] font-medium text-[var(--text)]">Starting cash ($)</label>
                 <Input
+                  id="sim-cash"
                   type="number"
                   min={0}
                   step={5000}
@@ -222,6 +224,7 @@ function SliderControl({
         <span className="tabular font-medium text-[var(--text)]">{value}</span>
       </div>
       <Slider
+        label={label}
         value={[Math.min(max, Math.max(min, value))]}
         min={min}
         max={max}

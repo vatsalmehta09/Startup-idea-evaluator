@@ -39,7 +39,8 @@
   --active: #ebedee;
   --border: #e8eaec;
   --rule: #f0f1f2;
-  --control: #cdced1;
+  /* Input/control boundaries: >=3:1 on --surface (WCAG 1.4.11). */
+  --control: #8a8d91;
   --text: #131416;
   --muted: #5d5f60;
   --faint: #676a6c;
@@ -69,7 +70,7 @@
   --active: #232327;
   --border: #242428;
   --rule: #1e1e22;
-  --control: #3a3a40;
+  --control: #6b6b73;
   --text: #f4f4f5;
   --muted: #a1a1aa;
   --faint: #8e8e93;

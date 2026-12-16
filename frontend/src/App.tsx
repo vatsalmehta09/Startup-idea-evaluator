@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   BarChart3,
@@ -47,7 +47,10 @@ type ThemeMode = "light" | "dark";
 const THEME_STORAGE_KEY = "venturelens_theme";
 
 const STAGES = ["Idea", "MVP", "Early Revenue"] as const;
+// Sent to the API as "" so the analyst infers the model instead of being biased by a default.
+const NOT_SURE = "Not sure, let the analyst decide";
 const MODELS = [
+  NOT_SURE,
   "B2B SaaS",
   "Consumer App",
   "Marketplace",
@@ -149,6 +152,29 @@ function VentureLogo() {
   );
 }
 
+const FIELD_LABELS: Record<string, string> = {
+  plain_english_explanation: "In plain English",
+  buyer_vs_user: "Who buys vs. who uses",
+  why_now: "Why now",
+  willingness_to_pay_signal: "Willingness to pay",
+  supplier_incentives_or_cogs: "Supplier incentives or cost of goods",
+  capacity_and_bottlenecks: "Capacity and bottlenecks",
+  cold_start_requirement: "Minimum supply needed to launch",
+  leakage_or_dependency_risk: "Leakage or dependency risk",
+  equilibrium_mechanism: "How to keep both sides balanced",
+  unit_throughput_metric: "Metric that links supply to demand",
+  verified_from_search: "Backed by search",
+  estimated_by_model: "Model estimate",
+};
+const ACRONYMS = /\b(tam|sam|som|cac|ltv|cogs|gmv|mrr|arr|arpu|acv|api|uvp|ai|b2b|b2c|usd)\b/gi;
+
+// Sentence case with real acronyms, instead of Title Casing raw JSON keys.
+function fieldLabel(key: string): string {
+  if (FIELD_LABELS[key]) return FIELD_LABELS[key];
+  const words = key.replace(/_/g, " ").trim();
+  return (words.charAt(0).toUpperCase() + words.slice(1)).replace(ACRONYMS, (m) => m.toUpperCase());
+}
+
 function StructuredDetails({ data }: { data: unknown }) {
   if (data === null || data === undefined) return null;
   if (typeof data !== "object") {
@@ -173,9 +199,7 @@ function StructuredDetails({ data }: { data: unknown }) {
     <dl className="divide-y divide-[var(--rule)] text-[14px]">
       {entries.map(([k, v]) => (
         <div key={k} className="py-2.5 first:pt-0 last:pb-0">
-          <dt className="text-[12px] font-medium text-[var(--muted)] capitalize">
-            {k.replace(/_/g, " ")}
-          </dt>
+          <dt className="text-[12px] font-medium text-[var(--muted)]">{fieldLabel(k)}</dt>
           <dd className="mt-1">
             {typeof v === "object" ? <StructuredDetails data={v} /> : String(v)}
           </dd>
@@ -191,6 +215,8 @@ export default function App() {
     document.documentElement.dataset.theme === "dark" ? "dark" : "light"
   );
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const closeNavRef = useRef<HTMLButtonElement>(null);
+  const [undoHistory, setUndoHistory] = useState<HistoryEntry[] | null>(null);
   const [apiReady, setApiReady] = useState<boolean | null>(null);
   const [showKeys, setShowKeys] = useState(false);
   const [geminiKey, setGeminiKey] = useState("");
@@ -198,7 +224,7 @@ export default function App() {
 
   const [idea, setIdea] = useState("");
   const [stage, setStage] = useState<string>("Idea");
-  const [businessModel, setBusinessModel] = useState<string>("B2B SaaS");
+  const [businessModel, setBusinessModel] = useState<string>(NOT_SURE);
   const [targetMarket, setTargetMarket] = useState("");
   const [competitors, setCompetitors] = useState("");
   const [extraInfo, setExtraInfo] = useState("");
@@ -270,7 +296,7 @@ export default function App() {
   const openPitchWithCurrent = () => {
     setIdea(report.idea);
     setStage(report.stage || "Idea");
-    setBusinessModel(report.business_model || "B2B SaaS");
+    setBusinessModel(report.business_model || NOT_SURE);
     setTargetMarket(report.target_market || "");
     setCompetitors(report.competitors || "");
     setExtraInfo(report.extra_info || "");
@@ -295,7 +321,7 @@ export default function App() {
         body: JSON.stringify({
           idea,
           stage,
-          business_model: businessModel,
+          business_model: businessModel === NOT_SURE ? "" : businessModel,
           target_market: targetMarket,
           competitors,
           extra_info: extraInfo,
@@ -420,10 +446,56 @@ export default function App() {
     setMobileMenuOpen(false);
   };
 
+  useEffect(() => {
+    if (!mobileMenuOpen) return;
+    const opener = document.activeElement as HTMLElement | null;
+    closeNavRef.current?.focus();
+    const onKey = (e: KeyboardEvent) => e.key === "Escape" && setMobileMenuOpen(false);
+    const desktop = window.matchMedia("(min-width: 768px)");
+    const onWide = () => desktop.matches && setMobileMenuOpen(false);
+    document.addEventListener("keydown", onKey);
+    desktop.addEventListener("change", onWide);
+    return () => {
+      document.removeEventListener("keydown", onKey);
+      desktop.removeEventListener("change", onWide);
+      opener?.focus();
+    };
+  }, [mobileMenuOpen]);
+
+  const resetHistory = () => {
+    setUndoHistory(history);
+    setHistory([SAMPLE_ENTRY]);
+    setActiveId(SAMPLE_ENTRY.id);
+  };
+
+  const undoReset = () => {
+    if (!undoHistory) return;
+    setHistory(undoHistory);
+    setActiveId(undoHistory[undoHistory.length - 1]?.id ?? SAMPLE_ENTRY.id);
+    setUndoHistory(null);
+  };
+
+  useEffect(() => {
+    if (!undoHistory) return;
+    const timer = window.setTimeout(() => setUndoHistory(null), 10000);
+    return () => window.clearTimeout(timer);
+  }, [undoHistory]);
+
+  const exportActions = [
+    {
+      label: "JSON",
+      run: () => downloadFile("venture_evaluation.json", JSON.stringify(report, null, 2), "application/json"),
+    },
+    { label: "Markdown", run: () => downloadFile("venture_evaluation.md", buildMarkdownReport(report), "text/markdown") },
+    { label: "HTML", run: () => downloadFile("venture_evaluation.html", buildPrintableHtml(report), "text/html") },
+  ];
+
   return (
     <div className="min-h-screen bg-[var(--ground)] text-[var(--text)] md:grid md:grid-cols-[228px_minmax(0,1fr)]">
       {/* Left Sidebar — tinted L-frame chrome, folds to sheet on mobile */}
       <aside
+        id="app-nav"
+        {...(mobileMenuOpen ? { role: "dialog", "aria-modal": true, "aria-label": "Navigation" } : {})}
         className={`${
           mobileMenuOpen ? "fixed inset-0 z-40 flex bg-[var(--surface)]" : "hidden"
         } flex-col px-3 py-4 md:sticky md:top-0 md:flex md:h-screen md:bg-transparent`}
@@ -441,10 +513,11 @@ export default function App() {
             </div>
           </div>
           <button
+            ref={closeNavRef}
             type="button"
             aria-label="Close navigation"
             onClick={() => setMobileMenuOpen(false)}
-            className="inline-flex size-8 items-center justify-center rounded-md text-[var(--muted)] hover:bg-[var(--raised)] md:hidden"
+            className="inline-flex size-10 items-center justify-center rounded-md text-[var(--muted)] hover:bg-[var(--raised)] md:hidden"
           >
             <X className="size-4" />
           </button>
@@ -484,13 +557,10 @@ export default function App() {
             {history.some((h) => !h.isSample) && (
               <button
                 type="button"
-                onClick={() => {
-                  setHistory([SAMPLE_ENTRY]);
-                  setActiveId(SAMPLE_ENTRY.id);
-                }}
-                className="cursor-pointer text-[12px] text-[var(--muted)] hover:text-[var(--text)]"
+                onClick={resetHistory}
+                className="inline-flex min-h-6 cursor-pointer items-center text-[12px] text-[var(--muted)] hover:text-[var(--text)]"
               >
-                Reset
+                Clear all
               </button>
             )}
           </div>
@@ -543,14 +613,16 @@ export default function App() {
       </aside>
 
       {/* Right Column: Top bar (48px, same frame ground, no divider) + Inset White Sheet */}
-      <div className="flex min-w-0 flex-col">
+      <div className="flex min-w-0 flex-col" inert={mobileMenuOpen}>
         <header className="flex h-12 shrink-0 items-center justify-between gap-3 px-4 md:px-6">
           <div className="flex min-w-0 items-center gap-2.5">
             <button
               type="button"
               aria-label="Open navigation"
+              aria-expanded={mobileMenuOpen}
+              aria-controls="app-nav"
               onClick={() => setMobileMenuOpen(true)}
-              className="inline-flex size-8 items-center justify-center rounded-md text-[var(--text)] hover:bg-[var(--raised)] md:hidden"
+              className="inline-flex size-10 items-center justify-center rounded-md text-[var(--text)] hover:bg-[var(--raised)] md:hidden"
             >
               <Menu className="size-4" />
             </button>
@@ -561,37 +633,41 @@ export default function App() {
 
           <div className="flex shrink-0 items-center gap-2">
             <div className="hidden items-center gap-1.5 lg:flex">
-              <button
-                type="button"
-                onClick={() =>
-                  downloadFile("venture_evaluation.json", JSON.stringify(report, null, 2), "application/json")
-                }
-                className="inline-flex h-8 shrink-0 cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-[6px] border border-[var(--control)] bg-[var(--surface)] px-2.5 text-[12px] font-medium hover:bg-[var(--raised)]"
-              >
-                <Download className="size-3.5" />
-                JSON
-              </button>
-              <button
-                type="button"
-                onClick={() =>
-                  downloadFile("venture_evaluation.md", buildMarkdownReport(report), "text/markdown")
-                }
-                className="inline-flex h-8 shrink-0 cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-[6px] border border-[var(--control)] bg-[var(--surface)] px-2.5 text-[12px] font-medium hover:bg-[var(--raised)]"
-              >
-                <Download className="size-3.5" />
-                Markdown
-              </button>
-              <button
-                type="button"
-                onClick={() =>
-                  downloadFile("venture_evaluation.html", buildPrintableHtml(report), "text/html")
-                }
-                className="inline-flex h-8 shrink-0 cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-[6px] border border-[var(--control)] bg-[var(--surface)] px-2.5 text-[12px] font-medium hover:bg-[var(--raised)]"
-              >
-                <Download className="size-3.5" />
-                HTML
-              </button>
+              {exportActions.map((action) => (
+                <button
+                  key={action.label}
+                  type="button"
+                  onClick={action.run}
+                  className="inline-flex h-8 shrink-0 cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-[6px] border border-[var(--control)] bg-[var(--surface)] px-2.5 text-[12px] font-medium hover:bg-[var(--raised)]"
+                >
+                  <Download className="size-3.5" aria-hidden="true" />
+                  {action.label}
+                </button>
+              ))}
             </div>
+            <details className="relative lg:hidden">
+              <summary
+                aria-label="Export report"
+                className="inline-flex size-10 cursor-pointer list-none items-center justify-center rounded-[6px] border border-[var(--control)] bg-[var(--surface)] hover:bg-[var(--raised)] [&::-webkit-details-marker]:hidden"
+              >
+                <Download className="size-4" aria-hidden="true" />
+              </summary>
+              <div className="absolute right-0 z-30 mt-1 w-40 rounded-lg border border-[var(--border)] bg-[var(--surface)] p-1 shadow-[0_8px_24px_rgba(0,0,0,0.12)]">
+                {exportActions.map((action) => (
+                  <button
+                    key={action.label}
+                    type="button"
+                    onClick={(e) => {
+                      action.run();
+                      e.currentTarget.closest("details")?.removeAttribute("open");
+                    }}
+                    className="flex h-10 w-full cursor-pointer items-center gap-2 rounded-md px-2.5 text-left text-[13px] hover:bg-[var(--raised)]"
+                  >
+                    Download {action.label}
+                  </button>
+                ))}
+              </div>
+            </details>
             <button
               type="button"
               onClick={() => setTheme((prev) => (prev === "dark" ? "light" : "dark"))}
@@ -629,8 +705,9 @@ export default function App() {
               </div>
               <div className="grid gap-3 sm:grid-cols-2">
                 <div className="space-y-1">
-                  <label className="text-[12px] font-medium text-[var(--muted)]">GEMINI_API_KEY</label>
+                  <label htmlFor="key-gemini" className="text-[12px] font-medium text-[var(--muted)]">GEMINI_API_KEY</label>
                   <Input
+                    id="key-gemini"
                     type="password"
                     className="id-tag h-9 border-[var(--control)] bg-[var(--surface)]"
                     placeholder="Uses backend .env when blank"
@@ -639,8 +716,9 @@ export default function App() {
                   />
                 </div>
                 <div className="space-y-1">
-                  <label className="text-[12px] font-medium text-[var(--muted)]">SERPAPI_KEY (optional)</label>
+                  <label htmlFor="key-serpapi" className="text-[12px] font-medium text-[var(--muted)]">SERPAPI_KEY (optional)</label>
                   <Input
+                    id="key-serpapi"
                     type="password"
                     className="id-tag h-9 border-[var(--control)] bg-[var(--surface)]"
                     placeholder="Uses Gemini Search grounding when blank"
@@ -660,7 +738,7 @@ export default function App() {
               <button
                 type="button"
                 onClick={() => selectNav("pitch")}
-                className="cursor-pointer font-semibold underline underline-offset-2"
+                className="inline-flex min-h-6 cursor-pointer items-center font-semibold underline underline-offset-2"
               >
                 Evaluate your own pitch
               </button>
@@ -679,7 +757,7 @@ export default function App() {
               <button
                 type="button"
                 onClick={openPitchWithCurrent}
-                className="cursor-pointer font-semibold underline underline-offset-2"
+                className="inline-flex min-h-6 cursor-pointer items-center font-semibold underline underline-offset-2"
               >
                 Re-run evaluation
               </button>
@@ -775,6 +853,123 @@ export default function App() {
                 </div>
               </div>
 
+              {/* Idea Anatomy & Demand-Supply Balance */}
+              {(ideaAnatomy || demandSupplyBalance || demandDynamics || supplyDynamics) && (
+                <div className="rounded-lg border border-[var(--border)] bg-[var(--surface)] p-5">
+                  <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <h2 className="text-[16px] font-semibold">Idea anatomy &amp; Demand-Supply</h2>
+                      {demandSupplyBalance?.primary_constraint && (
+                        <span className="inline-flex h-5 items-center rounded-full bg-[var(--pill-warning-bg)] px-2 text-[11px] font-medium text-[var(--pill-warning-ink)]">
+                          {demandSupplyBalance.primary_constraint}
+                        </span>
+                      )}
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setView("market")}
+                      className="inline-flex min-h-6 cursor-pointer items-center text-[12px] font-medium text-[var(--brand)] hover:underline"
+                    >
+                      Full market breakdown
+                    </button>
+                  </div>
+
+                  {ideaAnatomy && (
+                    <div className="border-b border-[var(--rule)] pb-4">
+                      {ideaAnatomy.plain_english_explanation && (
+                        <p className="mb-4 text-[14px] leading-relaxed text-[var(--text)]">
+                          {ideaAnatomy.plain_english_explanation}
+                        </p>
+                      )}
+                      <div className="grid gap-4 sm:grid-cols-3">
+                        <DetailCell label="What it does" value={ideaAnatomy.what_it_does || "Not specified"} />
+                        <DetailCell label="Problem solved" value={ideaAnatomy.problem_solved || "Not specified"} />
+                        <DetailCell label="Today's workaround" value={ideaAnatomy.current_workaround} />
+                        <DetailCell label="Who buys vs. who uses" value={ideaAnatomy.buyer_vs_user} />
+                        <div className="space-y-1">
+                          <div className="text-[12px] font-medium text-[var(--muted)]">Market category</div>
+                          <p className="text-[13px] font-medium text-[var(--text)]">
+                            {ideaAnatomy.market_category || report.business_model || "Unspecified"}
+                          </p>
+                          {ideaAnatomy.sub_vertical && (
+                            <p className="text-[12px] text-[var(--muted)]">{ideaAnatomy.sub_vertical}</p>
+                          )}
+                        </div>
+                        <DetailCell label="Why now" value={ideaAnatomy.why_now} />
+                      </div>
+                      {(ideaAnatomy.key_assumptions?.length ?? 0) > 0 && (
+                        <div className="mt-4 rounded-md bg-[var(--raised)] px-3 py-2.5">
+                          <div className="mb-1 text-[12px] font-medium text-[var(--muted)]">
+                            Assumptions made by the analyst
+                          </div>
+                          <ul className="list-disc space-y-0.5 pl-4 text-[12px] leading-relaxed text-[var(--text)]">
+                            {ideaAnatomy.key_assumptions?.map((a, i) => <li key={i}>{a}</li>)}
+                          </ul>
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  {(demandDynamics || supplyDynamics) && (
+                    <div className="grid gap-4 pt-4 sm:grid-cols-2">
+                      <div className="space-y-1.5">
+                        <div className="flex items-center justify-between">
+                          <span className="text-[12px] font-medium text-[var(--muted)]">Demand drivers</span>
+                          {demandDynamics?.urgency && (
+                            <span className="text-[11px] font-medium text-[var(--brand)]">
+                              Urgency: {demandDynamics.urgency}
+                            </span>
+                          )}
+                        </div>
+                        <p className="text-[13px] leading-relaxed text-[var(--text)]">
+                          {demandDynamics?.willingness_to_pay_signal ||
+                            demandDynamics?.buying_triggers?.[0] ||
+                            "Not specified"}
+                        </p>
+                        {demandDynamics?.demand_type && (
+                          <p className="text-[12px] text-[var(--muted)]">
+                            Pattern: {demandDynamics.demand_type}
+                          </p>
+                        )}
+                        {(demandDynamics?.substitutes?.length ?? 0) > 0 && (
+                          <p className="text-[12px] text-[var(--muted)]">
+                            Instead they use: {demandDynamics?.substitutes?.join(", ")}
+                          </p>
+                        )}
+                      </div>
+
+                      <div className="space-y-1.5">
+                        <div className="text-[12px] font-medium text-[var(--muted)]">Supply &amp; fulfillment</div>
+                        <p className="text-[13px] leading-relaxed text-[var(--text)]">
+                          {supplyDynamics?.fulfillment_mechanism || "Not specified"}
+                        </p>
+                        {(supplyDynamics?.cold_start_requirement ||
+                          supplyDynamics?.capacity_and_bottlenecks?.[0]) && (
+                          <p className="text-[12px] text-[var(--muted)]">
+                            Bottleneck:{" "}
+                            {supplyDynamics.cold_start_requirement ||
+                              supplyDynamics.capacity_and_bottlenecks?.[0]}
+                          </p>
+                        )}
+                      </div>
+                    </div>
+                  )}
+
+                  {demandSupplyBalance?.constraint_explanation && (
+                    <div className="mt-4 border-t border-[var(--rule)] pt-3 text-[12px] leading-relaxed text-[var(--muted)]">
+                      <span className="font-medium text-[var(--text)]">Balance insight: </span>
+                      {demandSupplyBalance.constraint_explanation}
+                      {demandSupplyBalance.unit_throughput_metric && (
+                        <div className="mt-1.5">
+                          <span className="font-medium text-[var(--text)]">Track: </span>
+                          {demandSupplyBalance.unit_throughput_metric}
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+              )}
+
               {/* 1fr + 360px Right Rail */}
               <div className="grid items-start gap-6 xl:grid-cols-[minmax(0,1fr)_360px]">
                 <div className="space-y-6">
@@ -824,7 +1019,7 @@ export default function App() {
                         <button
                           type="button"
                           onClick={() => setView("economics")}
-                          className="cursor-pointer text-[12px] font-medium text-[var(--brand)] hover:underline"
+                          className="inline-flex min-h-6 cursor-pointer items-center text-[12px] font-medium text-[var(--brand)] hover:underline"
                         >
                           Tune model
                         </button>
@@ -866,122 +1061,6 @@ export default function App() {
                     )}
                   </div>
 
-                  {/* Idea Anatomy & Demand-Supply Balance */}
-                  {(ideaAnatomy || demandSupplyBalance || demandDynamics || supplyDynamics) && (
-                    <div className="rounded-lg border border-[var(--border)] bg-[var(--surface)] p-5">
-                      <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
-                        <div className="flex flex-wrap items-center gap-2">
-                          <h2 className="text-[16px] font-semibold">Idea anatomy &amp; Demand-Supply</h2>
-                          {demandSupplyBalance?.primary_constraint && (
-                            <span className="inline-flex h-5 items-center rounded-full bg-[var(--pill-warning-bg)] px-2 text-[11px] font-medium text-[var(--pill-warning-ink)]">
-                              {demandSupplyBalance.primary_constraint}
-                            </span>
-                          )}
-                        </div>
-                        <button
-                          type="button"
-                          onClick={() => setView("market")}
-                          className="cursor-pointer text-[12px] font-medium text-[var(--brand)] hover:underline"
-                        >
-                          Full market breakdown
-                        </button>
-                      </div>
-
-                      {ideaAnatomy && (
-                        <div className="border-b border-[var(--rule)] pb-4">
-                          {ideaAnatomy.plain_english_explanation && (
-                            <p className="mb-4 text-[14px] leading-relaxed text-[var(--text)]">
-                              {ideaAnatomy.plain_english_explanation}
-                            </p>
-                          )}
-                          <div className="grid gap-4 sm:grid-cols-3">
-                            <DetailCell label="What it does" value={ideaAnatomy.what_it_does || "Not specified"} />
-                            <DetailCell label="Problem solved" value={ideaAnatomy.problem_solved || "Not specified"} />
-                            <DetailCell label="Today's workaround" value={ideaAnatomy.current_workaround} />
-                            <DetailCell label="Who buys vs. who uses" value={ideaAnatomy.buyer_vs_user} />
-                            <div className="space-y-1">
-                              <div className="text-[12px] font-medium text-[var(--muted)]">Market category</div>
-                              <p className="text-[13px] font-medium text-[var(--text)]">
-                                {ideaAnatomy.market_category || report.business_model || "Unspecified"}
-                              </p>
-                              {ideaAnatomy.sub_vertical && (
-                                <p className="text-[12px] text-[var(--muted)]">{ideaAnatomy.sub_vertical}</p>
-                              )}
-                            </div>
-                            <DetailCell label="Why now" value={ideaAnatomy.why_now} />
-                          </div>
-                          {(ideaAnatomy.key_assumptions?.length ?? 0) > 0 && (
-                            <div className="mt-4 rounded-md bg-[var(--raised)] px-3 py-2.5">
-                              <div className="mb-1 text-[12px] font-medium text-[var(--muted)]">
-                                Assumptions made by the analyst
-                              </div>
-                              <ul className="list-disc space-y-0.5 pl-4 text-[12px] leading-relaxed text-[var(--text)]">
-                                {ideaAnatomy.key_assumptions?.map((a, i) => <li key={i}>{a}</li>)}
-                              </ul>
-                            </div>
-                          )}
-                        </div>
-                      )}
-
-                      {(demandDynamics || supplyDynamics) && (
-                        <div className="grid gap-4 pt-4 sm:grid-cols-2">
-                          <div className="space-y-1.5">
-                            <div className="flex items-center justify-between">
-                              <span className="text-[12px] font-medium text-[var(--muted)]">Demand drivers</span>
-                              {demandDynamics?.urgency && (
-                                <span className="text-[11px] font-medium text-[var(--brand)]">
-                                  Urgency: {demandDynamics.urgency}
-                                </span>
-                              )}
-                            </div>
-                            <p className="text-[13px] leading-relaxed text-[var(--text)]">
-                              {demandDynamics?.willingness_to_pay_signal ||
-                                demandDynamics?.buying_triggers?.[0] ||
-                                "Not specified"}
-                            </p>
-                            {demandDynamics?.demand_type && (
-                              <p className="text-[12px] text-[var(--muted)]">
-                                Pattern: {demandDynamics.demand_type}
-                              </p>
-                            )}
-                            {(demandDynamics?.substitutes?.length ?? 0) > 0 && (
-                              <p className="text-[12px] text-[var(--muted)]">
-                                Instead they use: {demandDynamics?.substitutes?.join(", ")}
-                              </p>
-                            )}
-                          </div>
-
-                          <div className="space-y-1.5">
-                            <div className="text-[12px] font-medium text-[var(--muted)]">Supply &amp; fulfillment</div>
-                            <p className="text-[13px] leading-relaxed text-[var(--text)]">
-                              {supplyDynamics?.fulfillment_mechanism || "Not specified"}
-                            </p>
-                            {(supplyDynamics?.cold_start_requirement ||
-                              supplyDynamics?.capacity_and_bottlenecks?.[0]) && (
-                              <p className="text-[12px] text-[var(--muted)]">
-                                Bottleneck:{" "}
-                                {supplyDynamics.cold_start_requirement ||
-                                  supplyDynamics.capacity_and_bottlenecks?.[0]}
-                              </p>
-                            )}
-                          </div>
-                        </div>
-                      )}
-
-                      {demandSupplyBalance?.constraint_explanation && (
-                        <div className="mt-4 border-t border-[var(--rule)] pt-3 text-[12px] leading-relaxed text-[var(--muted)]">
-                          <span className="font-medium text-[var(--text)]">Balance insight: </span>
-                          {demandSupplyBalance.constraint_explanation}
-                          {demandSupplyBalance.unit_throughput_metric && (
-                            <div className="mt-1.5">
-                              <span className="font-medium text-[var(--text)]">Track: </span>
-                              {demandSupplyBalance.unit_throughput_metric}
-                            </div>
-                          )}
-                        </div>
-                      )}
-                    </div>
-                  )}
                 </div>
 
                 {/* Right Rail — First Rejection Risk + Validation Queue */}
@@ -1091,8 +1170,9 @@ export default function App() {
               <div className="space-y-4 rounded-lg border border-[var(--border)] bg-[var(--surface)] p-5">
                 <div className="grid gap-4 md:grid-cols-3">
                   <div className="space-y-1.5 md:col-span-2">
-                    <label className="text-[13px] font-medium">Idea description</label>
+                    <label htmlFor="pitch-idea" className="text-[13px] font-medium">Idea description</label>
                     <Textarea
+                      id="pitch-idea"
                       rows={4}
                       className="border-[var(--control)] bg-[var(--surface)]"
                       placeholder="What problem do you solve, for whom, and how do you monetize?"
@@ -1102,9 +1182,9 @@ export default function App() {
                   </div>
                   <div className="space-y-3">
                     <div className="space-y-1.5">
-                      <label className="text-[13px] font-medium">Stage</label>
+                      <label htmlFor="pitch-stage" className="text-[13px] font-medium">Stage</label>
                       <Select value={stage} onValueChange={(v) => v && setStage(v)}>
-                        <SelectTrigger className="h-9 w-full border-[var(--control)] bg-[var(--surface)]">
+                        <SelectTrigger id="pitch-stage" className="h-9 w-full border-[var(--control)] bg-[var(--surface)]">
                           <SelectValue />
                         </SelectTrigger>
                         <SelectContent>
@@ -1117,9 +1197,9 @@ export default function App() {
                       </Select>
                     </div>
                     <div className="space-y-1.5">
-                      <label className="text-[13px] font-medium">Business model</label>
+                      <label htmlFor="pitch-model" className="text-[13px] font-medium">Business model</label>
                       <Select value={businessModel} onValueChange={(v) => v && setBusinessModel(v)}>
-                        <SelectTrigger className="h-9 w-full border-[var(--control)] bg-[var(--surface)]">
+                        <SelectTrigger id="pitch-model" className="h-9 w-full border-[var(--control)] bg-[var(--surface)]">
                           <SelectValue />
                         </SelectTrigger>
                         <SelectContent>
@@ -1136,8 +1216,9 @@ export default function App() {
 
                 <div className="grid gap-4 sm:grid-cols-3">
                   <div className="space-y-1.5">
-                    <label className="text-[13px] font-medium">Target market</label>
+                    <label htmlFor="pitch-market" className="text-[13px] font-medium">Target market</label>
                     <Input
+                      id="pitch-market"
                       className="h-9 border-[var(--control)] bg-[var(--surface)]"
                       placeholder="e.g. US SMB accounting firms"
                       value={targetMarket}
@@ -1145,8 +1226,9 @@ export default function App() {
                     />
                   </div>
                   <div className="space-y-1.5">
-                    <label className="text-[13px] font-medium">Known competitors</label>
+                    <label htmlFor="pitch-competitors" className="text-[13px] font-medium">Known competitors</label>
                     <Input
+                      id="pitch-competitors"
                       className="h-9 border-[var(--control)] bg-[var(--surface)]"
                       placeholder="Comma-separated names"
                       value={competitors}
@@ -1154,8 +1236,9 @@ export default function App() {
                     />
                   </div>
                   <div className="space-y-1.5">
-                    <label className="text-[13px] font-medium">Distribution / pricing notes</label>
+                    <label htmlFor="pitch-notes" className="text-[13px] font-medium">Distribution / pricing notes</label>
                     <Input
+                      id="pitch-notes"
                       className="h-9 border-[var(--control)] bg-[var(--surface)]"
                       placeholder="Edge, pricing model, or constraints"
                       value={extraInfo}
@@ -1164,12 +1247,19 @@ export default function App() {
                   </div>
                 </div>
 
-                {error && <p className="text-[13px] text-[var(--negative)]">{error}</p>}
-                {loading && (
-                  <div className="rounded-md border border-[var(--border)] bg-[var(--raised)] px-3 py-2 text-[12px] text-[var(--muted)]">
-                    Fetching live search signals, running parallel Market &amp; Financial analysis, and synthesizing advisor verdict…
-                  </div>
+                {error && (
+                  <p role="alert" className="text-[13px] text-[var(--negative)]">
+                    {error}
+                  </p>
                 )}
+                {/* Persistent status region so screen readers announce the long-running evaluation. */}
+                <div role="status">
+                  {loading && (
+                    <div className="rounded-md border border-[var(--border)] bg-[var(--raised)] px-3 py-2 text-[12px] text-[var(--muted)]">
+                      Fetching live search signals, running parallel Market &amp; Financial analysis, and synthesizing advisor verdict…
+                    </div>
+                  )}
+                </div>
 
                 <div className="flex items-center justify-between pt-1">
                   <span className="text-[12px] text-[var(--muted)]">
@@ -1360,6 +1450,7 @@ export default function App() {
                 <div className="flex gap-2">
                   <Input
                     className="h-9 border-[var(--control)] bg-[var(--surface)]"
+                    aria-label="Follow-up question for the coach"
                     placeholder="Ask a follow-up question…"
                     value={coachInput}
                     onChange={(e) => setCoachInput(e.target.value)}
@@ -1428,6 +1519,26 @@ export default function App() {
             </div>
           )}
         </main>
+      </div>
+
+      <div role="status" className="pointer-events-none fixed inset-x-0 bottom-4 z-50 flex justify-center px-4">
+        {undoHistory && (
+          <div className="pointer-events-auto flex items-center gap-3 rounded-lg bg-[var(--primary)] py-2 pr-2 pl-4 text-[13px] text-[var(--primary-ink)] shadow-[0_8px_24px_rgba(0,0,0,0.18)]">
+            <span>
+              {(() => {
+                const n = undoHistory.filter((h) => !h.isSample).length;
+                return `Cleared ${n} saved evaluation${n === 1 ? "" : "s"}.`;
+              })()}
+            </span>
+            <button
+              type="button"
+              onClick={undoReset}
+              className="inline-flex h-8 cursor-pointer items-center rounded-md px-3 font-semibold underline underline-offset-2 hover:opacity-80"
+            >
+              Undo
+            </button>
+          </div>
+        )}
       </div>
     </div>
   );

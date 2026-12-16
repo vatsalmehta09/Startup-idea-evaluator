@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useState, type KeyboardEvent, type PointerEvent } from "react";
 import type { UnitEconPoint } from "@/types";
 
 interface RunwayChartProps {
@@ -51,15 +51,39 @@ export function RunwayChart({ data, dataKey, height = 220 }: RunwayChartProps) {
   const active = hoverIdx !== null ? data[hoverIdx] : null;
   const activeX = hoverIdx !== null ? xFor(hoverIdx) : 0;
   const activeY = active ? yFor(active[dataKey]) : 0;
+  const seriesName = dataKey === "cash_balance" ? "cash balance" : "monthly revenue";
+  const last = data.length - 1;
+
+  // Pointer events cover mouse, pen and touch; map the pointer x back into viewBox space.
+  const pickFromPointer = (e: PointerEvent<SVGSVGElement>) => {
+    const rect = e.currentTarget.getBoundingClientRect();
+    const x = ((e.clientX - rect.left) / rect.width) * W;
+    const idx = Math.round(((x - pad.left) / plotW) * last);
+    setHoverIdx(Math.max(0, Math.min(last, idx)));
+  };
+
+  const onKeyDown = (e: KeyboardEvent<SVGSVGElement>) => {
+    const moves: Record<string, number> = { ArrowLeft: -1, ArrowRight: 1, Home: -Infinity, End: Infinity };
+    if (!(e.key in moves)) return;
+    e.preventDefault();
+    setHoverIdx((prev) => Math.max(0, Math.min(last, (prev ?? last) + moves[e.key])));
+  };
 
   return (
     <div className="relative w-full">
       <svg
         viewBox={`0 0 ${W} ${H}`}
         className="h-auto w-full select-none"
+        style={{ touchAction: "pan-y" }}
         role="img"
-        aria-label={`24-month ${dataKey === "cash_balance" ? "cash balance" : "monthly revenue"} trajectory`}
-        onMouseLeave={() => setHoverIdx(null)}
+        tabIndex={0}
+        aria-label={`24-month ${seriesName} trajectory, ending at $${data[last][dataKey].toLocaleString()}. Use left and right arrow keys to read each month.`}
+        onPointerMove={pickFromPointer}
+        onPointerDown={pickFromPointer}
+        onPointerLeave={(e) => e.pointerType === "mouse" && setHoverIdx(null)}
+        onFocus={() => setHoverIdx((prev) => prev ?? last)}
+        onBlur={() => setHoverIdx(null)}
+        onKeyDown={onKeyDown}
       >
         {yTicks.map((tv, i) => {
           const y = yFor(tv);
@@ -141,22 +165,10 @@ export function RunwayChart({ data, dataKey, height = 220 }: RunwayChartProps) {
             </g>
           </g>
         )}
-
-        {data.map((_, idx) => {
-          const bw = plotW / data.length;
-          return (
-            <rect
-              key={idx}
-              x={xFor(idx) - bw / 2}
-              y={pad.top}
-              width={Math.max(8, bw)}
-              height={plotH}
-              fill="transparent"
-              onMouseEnter={() => setHoverIdx(idx)}
-            />
-          );
-        })}
       </svg>
+      <p className="sr-only" aria-live="polite">
+        {active ? `Month ${active.month}: $${active[dataKey].toLocaleString()} ${seriesName}` : ""}
+      </p>
     </div>
   );
 }
