@@ -1,6 +1,6 @@
 # Startup Idea Evaluator
 
-A CrewAI-based project that evaluates startup ideas across Market, Financial, and Strategic dimensions using Google Gemini and SerpAPI for real-world insights.
+A multi-stage AI pipeline that evaluates startup ideas across Market, Financial, and Strategic dimensions using Google Gemini and optional SerpAPI web insights.
 
 This project helps founders, students, and investors quickly understand the feasibility, competitive landscape, and financial potential of any business idea — all from a single interface.
 
@@ -40,16 +40,19 @@ It returns a structured JSON report and a Streamlit web interface for interactiv
 
 ```
 startup-idea-evaluator/
-├─ .venv/                    # Python virtual environment
+├─ app/
+│  └─ main.py               # FastAPI /health, /evaluate, /followup endpoints
 ├─ crew/
-│  ├─ agents.py              # Market, Financial, Advisor agents
-├─ services/
-│  ├─ gemini_client.py       # Gemini API wrapper
-├─ run_cli.py                # Command-line interface
-├─ app.py                    # Streamlit app interface
-├─ output_report.json        # Generated report
-├─ README.md                 # Project documentation
-└─ requirements.txt          # Python dependencies
+│  └─ agents.py             # Evaluation pipeline, unit economics, coach, exports
+├─ examples/
+│  └─ input_example.json    # Sample input payload
+├─ frontend/                # React + TypeScript + Tailwind + shadcn/ui web app
+├─ tests/
+│  └─ test_evaluator.py     # Unit tests (stdlib unittest)
+├─ app.py                   # Streamlit web UI
+├─ run_cli.py               # Command-line interface
+├─ README.md                # Project documentation
+└─ requirements.txt         # Python dependencies
 ```
 
 ---
@@ -82,10 +85,10 @@ source .venv/bin/activate
 pip install -r requirements.txt
 ```
 
-5. Set your Gemini API key:
+5. Set your API keys (`.env` is loaded automatically):
 ```bash
-export GEMINI_API_KEY=<your_key>    # Mac/Linux
-set GEMINI_API_KEY=<your_key>       # Windows
+export GEMINI_API_KEY=<your_key>    # Required
+export SERPAPI_KEY=<your_key>       # Optional (enables live web search)
 ```
 
 ---
@@ -93,34 +96,35 @@ set GEMINI_API_KEY=<your_key>       # Windows
 ## Usage
 
 ### Command-Line Interface
-Run the CLI to evaluate a startup idea:
+Run the CLI interactively or pass a JSON file:
 ```bash
 python run_cli.py
+python run_cli.py --input examples/input_example.json --output output_report.json --markdown report.md
 ```
-Follow the prompts to enter:
-- Idea description
-- Target market / industry
-- Competitors
-- Extra information (optional)
-
-The report will be generated as `output_report.json`.
 
 ### Streamlit Interface
 Run the Streamlit app:
 ```bash
 streamlit run app.py
 ```
-- Input your startup idea details in the web interface.
-- Click **Evaluate** to view a structured report with market analysis, financial analysis, and advisor recommendations.
+
+### React + FastAPI Web App
+Start the FastAPI backend and Vite React frontend in two terminals:
+```bash
+uvicorn app.main:app --reload --port 8000
+```
+```bash
+cd frontend && npm install && npm run dev
+```
+Open `http://localhost:5173`.
 
 ---
 
 ## Model Details
 
-- **Gemini Model Used:** gemini-2.5-flash
-- **Temperature:** 0.2-0.3 (for deterministic output)
-- **Random Seed (Optional):** 42 for reproducible results
-- **Features:** Multi-agent CrewAI setup for structured evaluation
+- **Gemini Model Used:** gemini-2.5-flash (JSON mode enabled)
+- **Temperature:** 0.2
+- **Viability Scale:** Standardized `0.0–10.0` score with `High` / `Medium` / `Low` label
 
 ---
 
@@ -148,7 +152,7 @@ streamlit run app.py
     "strengths": [...],
     "weaknesses": [...],
     "recommendations": [...],
-    "viability_score": 68,
+    "viability_score": 6.8,
     "viability_label": "Medium"
   }
 }
@@ -168,8 +172,9 @@ streamlit run app.py
 
 - Python 3.10+
 - Streamlit
+- FastAPI + Uvicorn
 - Requests
-- CrewAI (or local abstraction)
+- Python-dotenv
 
 ---
 
