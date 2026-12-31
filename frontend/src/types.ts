@@ -83,6 +83,16 @@ export interface FirstRejectionRisk {
   evidence_needed_to_disprove?: string;
 }
 
+export interface EvaluationMeta {
+  depth?: "quick" | "deep" | string;
+  cached_signals?: boolean;
+  gemini_calls?: number;
+  serpapi_calls?: number;
+  prompt_tokens?: number;
+  output_tokens?: number;
+  total_tokens?: number;
+}
+
 export interface EvaluationReport {
   title?: string;
   idea: string;
@@ -93,6 +103,7 @@ export interface EvaluationReport {
   extra_info?: string;
   timestamp?: number;
   sources: SourceLink[];
+  evaluation_meta?: EvaluationMeta;
   market_analysis: MarketAnalysis;
   financial_analysis: Record<string, unknown>;
   advisor: {
@@ -131,6 +142,7 @@ export interface HistoryEntry {
   isSample?: boolean;
   report: EvaluationReport;
   chat: ChatTurn[];
+  experimentStatuses?: Record<number, "pending" | "passed" | "failed">;
 }
 
 export interface UnitEconSeed {
@@ -246,108 +258,17 @@ export function computeUnitEconomics(seed: UnitEconSeed, months = 24): UnitEconR
   };
 }
 
-export function buildMarkdownReport(report: EvaluationReport): string {
-  const score = report.viability_score !== null ? `${report.viability_score}/10 (${report.viability_label ?? "Unlabeled"})` : "N/A";
-  const parts = [
-    "# Startup Idea Evaluation Report",
-    `- **Idea:** ${report.idea}`,
-    `- **Stage / Model:** ${report.stage || "Unspecified"} / ${report.business_model || "Unspecified"}`,
-    `- **Target Market:** ${report.target_market || "Not specified"}`,
-    `- **Viability Score:** ${score}`,
-    "",
-  ];
-  if (report.advisor?.first_rejection_risk) {
-    parts.push("## First Rejection Risk", "```json", JSON.stringify(report.advisor.first_rejection_risk, null, 2), "```", "");
+/** Compute the minimum monthly price yielding Month-12 cashflow neutrality and >= 3x LTV:CAC. */
+export function solveTargetBreakEvenPrice(seed: UnitEconSeed): number {
+  const churn = Math.max(0, Math.min(100, seed.monthly_churn_pct)) / 100;
+  const margin = Math.max(0.1, Math.min(1, seed.gross_margin_pct / 100));
+  const newCust = Math.max(1, Math.round(seed.new_customers_per_month));
+  let active12 = 0;
+  for (let m = 1; m <= 12; m++) {
+    active12 = active12 * (1 - churn) + newCust;
   }
-  if (report.advisor?.validation_experiments?.length) {
-    parts.push("## Validation Experiments", "```json", JSON.stringify(report.advisor.validation_experiments, null, 2), "```", "");
-  }
-  parts.push(
-    "## Market Analysis",
-    "```json",
-    JSON.stringify(report.market_analysis, null, 2),
-    "```",
-    "",
-    "## Financial Analysis",
-    "```json",
-    JSON.stringify(report.financial_analysis, null, 2),
-    "```",
-    "",
-    "## Strategic Advisory",
-    "```json",
-    JSON.stringify(report.advisor, null, 2),
-    "```"
-  );
-  if (report.sources?.length) {
-    parts.push("", "## Search Sources");
-    for (const s of report.sources) parts.push(`- [${s.title || s.link}](${s.link})`);
-  }
-  return parts.join("\n");
-}
-
-function escapeHtml(text: string): string {
-  return text
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;")
-    .replace(/'/g, "&#39;");
-}
-
-export function buildPrintableHtml(report: EvaluationReport): string {
-  const score =
-    report.viability_score !== null
-      ? `${report.viability_score}/10 (${report.viability_label ?? "Unlabeled"})`
-      : "N/A";
-  const breakdown = report.advisor?.viability_assessment?.scoring_breakdown ?? {};
-  const subscoreRows = Object.entries(breakdown)
-    .map(
-      ([k, v]) =>
-        `<tr><td>${escapeHtml(k.replace(/_/g, " "))}</td><td>${escapeHtml(String(v))}/10</td></tr>`
-    )
-    .join("");
-  const sourceItems = (report.sources ?? [])
-    .map(
-      (s) =>
-        `<li><a href="${escapeHtml(s.link)}">${escapeHtml(s.title || s.link)}</a></li>`
-    )
-    .join("");
-
-  return `<!doctype html>
-<html lang="en">
-<head>
-<meta charset="utf-8" />
-<title>Startup Evaluation - ${escapeHtml(report.idea.slice(0, 60))}</title>
-<style>
-  body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; max-width: 860px; margin: 2rem auto; padding: 0 1.25rem; color: #111; line-height: 1.5; }
-  h1, h2 { border-bottom: 1px solid #e5e7eb; padding-bottom: 0.35rem; }
-  .meta { background: #f8fafc; padding: 1rem; border-radius: 8px; border: 1px solid #e5e7eb; }
-  table { width: 100%; border-collapse: collapse; margin: 1rem 0; }
-  th, td { text-align: left; padding: 0.45rem 0.6rem; border-bottom: 1px solid #e5e7eb; text-transform: capitalize; }
-  pre { background: #f8fafc; padding: 0.85rem; border-radius: 6px; overflow-x: auto; font-size: 0.85rem; }
-  @media print { body { margin: 0; } }
-</style>
-</head>
-<body>
-  <h1>Startup Idea Evaluation Report</h1>
-  <div class="meta">
-    <p><strong>Idea:</strong> ${escapeHtml(report.idea)}</p>
-    <p><strong>Stage / Model:</strong> ${escapeHtml(report.stage || "Unspecified")} / ${escapeHtml(report.business_model || "Unspecified")}</p>
-    <p><strong>Target Market:</strong> ${escapeHtml(report.target_market || "Not specified")}</p>
-    <p><strong>Viability Score:</strong> ${escapeHtml(score)}</p>
-  </div>
-  ${subscoreRows ? `<h2>Score Breakdown</h2><table><tr><th>Dimension</th><th>Score</th></tr>${subscoreRows}</table>` : ""}
-  <h2>First Rejection Risk</h2>
-  <pre>${escapeHtml(JSON.stringify(report.advisor?.first_rejection_risk ?? {}, null, 2))}</pre>
-  <h2>Validation Experiments</h2>
-  <pre>${escapeHtml(JSON.stringify(report.advisor?.validation_experiments ?? [], null, 2))}</pre>
-  <h2>Market Analysis</h2>
-  <pre>${escapeHtml(JSON.stringify(report.market_analysis ?? {}, null, 2))}</pre>
-  <h2>Financial Analysis</h2>
-  <pre>${escapeHtml(JSON.stringify(report.financial_analysis ?? {}, null, 2))}</pre>
-  <h2>Advisor Report</h2>
-  <pre>${escapeHtml(JSON.stringify(report.advisor ?? {}, null, 2))}</pre>
-  ${sourceItems ? `<h2>Search Sources</h2><ul>${sourceItems}</ul>` : ""}
-</body>
-</html>`;
+  const m12Price = (seed.monthly_burn + newCust * seed.cac) / Math.max(1, active12 * margin);
+  const avgLife = churn > 0 ? 1 / churn : 36;
+  const ltv3xPrice = seed.cac > 0 ? (3 * seed.cac) / (margin * avgLife) : 1;
+  return Math.max(1, Math.ceil(Math.max(m12Price, ltv3xPrice)));
 }

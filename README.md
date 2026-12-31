@@ -1,14 +1,14 @@
-# Startup Idea Evaluator
+# VentureLens
 
-A multi-stage AI pipeline that evaluates startup ideas across Market, Financial, and Strategic dimensions using Google Gemini and optional SerpAPI web insights.
+An AI venture diligence studio and multi-stage evaluation pipeline that dissects startup ideas across Idea Anatomy, Demand vs. Supply Equilibrium, Competitive Reality, Financials, and Pre-Mortem Advisory using Google Gemini and optional SerpAPI web insights.
 
-This project helps founders, students, and investors quickly understand the feasibility, competitive landscape, and financial potential of any business idea — all from a single interface.
+This project helps founders, students, and investors stress-test unit economics, competitive moats, and feasibility from a React studio frontend (`frontend/`), FastAPI service (`app/main.py`), Streamlit UI (`app.py`), or CLI (`run_cli.py`).
 
 ---
 
 ## Overview
 
-The Startup Idea Evaluator is an intelligent agent-based system that uses LLMs (Gemini) and live web data (SerpAPI) to provide an objective, multi-layered evaluation of a startup concept.
+**VentureLens** *(formerly Startup Idea Evaluator)* uses Gemini reasoning and live web search/grounding to deliver an objective, multi-layered evaluation of any startup pitch.
 
 Each idea is analyzed through three expert AI agents:
 

@@ -16,6 +16,22 @@ def _gemini_envelope(payload: dict) -> dict:
 
 
 class EvaluatorTests(unittest.TestCase):
+    def setUp(self):
+        self._cache_tmp = tempfile.TemporaryDirectory()
+        self._orig_cache_env = os.environ.get("VENTURELENS_CACHE_PATH")
+        os.environ["VENTURELENS_CACHE_PATH"] = str(Path(self._cache_tmp.name) / "signals_cache.json")
+        if hasattr(agents, "clear_signals_cache"):
+            agents.clear_signals_cache()
+
+    def tearDown(self):
+        if self._orig_cache_env is None:
+            os.environ.pop("VENTURELENS_CACHE_PATH", None)
+        else:
+            os.environ["VENTURELENS_CACHE_PATH"] = self._orig_cache_env
+        if hasattr(agents, "clear_signals_cache"):
+            agents.clear_signals_cache()
+        self._cache_tmp.cleanup()
+
     def test_empty_idea_rejected_and_missing_key_raises_at_call_time(self):
         with self.assertRaises(ValueError):
             agents.evaluate_startup_idea({"idea": "   "})
@@ -208,7 +224,11 @@ class EvaluatorTests(unittest.TestCase):
         sent_sys = post_mock.call_args.kwargs["json"]["systemInstruction"]["parts"][0]["text"]
         self.assertIn("demand and supply", sent_sys.lower())
 
+        md_doc = agents.format_report_markdown(report)
+        self.assertIn("# VentureLens Evaluation Report", md_doc)
+
         html_doc = agents.format_report_html(report)
+        self.assertIn("<h1>VentureLens Evaluation Report</h1>", html_doc)
         self.assertNotIn("<script>alert(1)</script>", html_doc)
         self.assertIn("&lt;script&gt;alert(1)&lt;/script&gt;", html_doc)
 
@@ -240,6 +260,7 @@ class EvaluatorTests(unittest.TestCase):
         except TypeError as exc:
             self.skipTest(f"Host fastapi/starlette mismatch: {exc}")
 
+        self.assertEqual(app.title, "VentureLens")
         client = TestClient(app)
         self.assertEqual(client.get("/health").json(), {"status": "ok"})
         self.assertEqual(client.post("/evaluate", json={"idea": "   "}).status_code, 400)
@@ -265,6 +286,158 @@ class EvaluatorTests(unittest.TestCase):
         self.assertEqual(f_ok.status_code, 200)
         self.assertEqual(f_ok.json(), {"answer": "Test B2B pricing"})
         self.assertEqual(follow_mock.call_args.kwargs["gemini_api_key"], "g-hdr")
+
+    def test_quick_triage_uses_single_gemini_call_and_zero_search(self):
+        quick_payload = {
+            "market_analysis": {
+                "idea_understanding": {"plain_english_explanation": "Tracks reusable pallets via QR scans."},
+                "demand_supply_balance": {"primary_constraint": "Demand-constrained"},
+                "market_summary": {"market_size": {"tam": "$4B", "sam": "$400M", "som": "$12M"}},
+            },
+            "financial_analysis": {
+                "unit_economics_seed": {"monthly_price": 199, "cac": 400, "monthly_churn_pct": 3}
+            },
+            "advisor": {
+                "executive_summary": {"venture_thesis": "Clear ROI on pallet loss prevention."},
+                "first_rejection_risk": {"primary_killer": "Warehouse workflow friction"},
+                "validation_experiments": [{"experiment": "10 dock audits", "side_tested": "Demand"}],
+                "viability_assessment": {
+                    "viability_score": 7.8,
+                    "scoring_breakdown": {"market_opportunity": 8, "financial_feasibility": 7.5},
+                },
+            },
+        }
+        resp = MagicMock(status_code=200)
+        resp.json.return_value = {
+            "candidates": [{"content": {"parts": [{"text": json.dumps(quick_payload)}]}}],
+            "usageMetadata": {"promptTokenCount": 120, "candidatesTokenCount": 80, "totalTokenCount": 200},
+        }
+        with patch("crew.agents.load_dotenv"), patch.dict(os.environ, {"GEMINI_API_KEY": "g-key"}, clear=False), patch(
+            "crew.agents.requests.post", return_value=resp
+        ) as post_mock, patch("crew.agents.requests.get") as get_mock:
+            report = agents.evaluate_startup_idea({"idea": "B2B pallet tracker", "depth": "quick"})
+
+        self.assertEqual(post_mock.call_count, 1)
+        get_mock.assert_not_called()
+        sent_json = post_mock.call_args.kwargs["json"]
+        self.assertNotIn("tools", sent_json)
+        self.assertEqual(report["viability_score"], 7.8)
+        self.assertEqual(report["viability_label"], "High")
+        meta = report["evaluation_meta"]
+        self.assertEqual(meta["depth"], "quick")
+        self.assertEqual(meta["gemini_calls"], 1)
+        self.assertEqual(meta["serpapi_calls"], 0)
+        self.assertEqual(meta["total_tokens"], 200)
+
+    def test_signals_cache_reuses_serpapi_results_and_respects_bypass(self):
+        serp_resp = MagicMock(status_code=200)
+        serp_resp.raise_for_status.return_value = None
+        serp_resp.json.return_value = {
+            "organic_results": [{"title": "TrackCo", "link": "https://example.com/track", "snippet": "info"}]
+        }
+
+        def fake_post(url, headers=None, json=None, timeout=None):
+            text = json["contents"][0]["parts"][0]["text"]
+            resp = MagicMock(status_code=200)
+            if "Market Analyst" in text:
+                resp.json.return_value = _gemini_envelope({"market_summary": {"growth_potential": "High"}})
+            elif "Financial Analyst" in text:
+                resp.json.return_value = _gemini_envelope({"unit_economics_seed": {"monthly_price": 49}})
+            else:
+                resp.json.return_value = _gemini_envelope({"viability_assessment": {"viability_score": 7.2}})
+            return resp
+
+        with patch("crew.agents.load_dotenv"), patch(
+            "crew.agents.requests.get", return_value=serp_resp
+        ) as get_mock, patch("crew.agents.requests.post", side_effect=fake_post):
+            r1 = agents.evaluate_startup_idea(
+                {"idea": "AI cold-chain monitor", "stage": "Idea", "target_market": "Pharma"},
+                gemini_api_key="g-k",
+                serpapi_api_key="s-k",
+            )
+            r2 = agents.evaluate_startup_idea(
+                {"idea": "AI cold-chain monitor", "stage": "MVP", "target_market": "Pharma"},
+                gemini_api_key="g-k",
+                serpapi_api_key="s-k",
+            )
+            r3 = agents.evaluate_startup_idea(
+                {"idea": "AI cold-chain monitor", "stage": "MVP", "target_market": "Pharma", "bypass_cache": True},
+                gemini_api_key="g-k",
+                serpapi_api_key="s-k",
+            )
+
+        self.assertEqual(get_mock.call_count, 6)
+        self.assertFalse(r1["evaluation_meta"]["cached_signals"])
+        self.assertEqual(r1["evaluation_meta"]["serpapi_calls"], 3)
+        self.assertTrue(r2["evaluation_meta"]["cached_signals"])
+        self.assertEqual(r2["evaluation_meta"]["serpapi_calls"], 0)
+        self.assertFalse(r3["evaluation_meta"]["cached_signals"])
+        self.assertEqual(r3["evaluation_meta"]["serpapi_calls"], 3)
+
+    def test_ic_memo_export_clean_sections_and_sanitized_links(self):
+        rich_report = {
+            "idea": "<script>alert(1)</script> Freight auditor",
+            "stage": "MVP",
+            "business_model": "B2B SaaS",
+            "target_market": "US distributors",
+            "viability_score": 8.1,
+            "viability_label": "High",
+            "market_analysis": {
+                "idea_understanding": {"plain_english_explanation": "Flags carrier billing duplicates."},
+                "demand_supply_balance": {"primary_constraint": "Demand-constrained"},
+                "market_summary": {"market_size": {"tam": "$2B", "sam": "$300M", "som": "$15M"}},
+            },
+            "financial_analysis": {
+                "unit_economics_seed": {"monthly_price": 499, "cac": 1200, "monthly_churn_pct": 2.5}
+            },
+            "advisor": {
+                "executive_summary": {"venture_thesis": "Fast ROI wedge."},
+                "first_rejection_risk": {"primary_killer": "ERP integration friction", "why_it_kills": "Delays onboarding"},
+                "validation_experiments": [{"experiment": "Audit 5 CSVs", "side_tested": "Demand", "pass_threshold": "30% find >$1k"}],
+                "viability_assessment": {"scoring_breakdown": {"market_opportunity": 8.5}},
+            },
+            "sources": [
+                {"title": "Good Ref", "link": "https://example.com/ok"},
+                {"title": "Bad Link", "link": "javascript:alert(1)"},
+            ],
+        }
+        md_doc = agents.format_report_markdown(rich_report)
+        html_doc = agents.format_report_html(rich_report)
+        self.assertNotIn("```json", md_doc)
+        self.assertIn("First Rejection Risk", md_doc)
+        self.assertIn("ERP integration friction", md_doc)
+        self.assertNotIn("<pre>", html_doc)
+        self.assertIn("&lt;script&gt;alert(1)&lt;/script&gt;", html_doc)
+        self.assertIn("https://example.com/ok", html_doc)
+        self.assertNotIn("javascript:alert(1)", html_doc)
+
+    def test_fastapi_stream_endpoint_emits_progress_and_complete(self):
+        try:
+            from fastapi.testclient import TestClient
+            from app.main import app
+        except TypeError as exc:
+            self.skipTest(f"Host fastapi/starlette mismatch: {exc}")
+
+        stub = {"idea": "StreamX", "viability_score": 7.4, "viability_label": "Medium", "advisor": {}, "sources": []}
+
+        def fake_eval(payload, on_progress=None, gemini_api_key=None, serpapi_api_key=None):
+            if on_progress:
+                on_progress("search", "Gathering signals...")
+                on_progress("done", "Complete.")
+            return {**stub, "depth_used": payload.get("depth")}
+
+        client = TestClient(app)
+        with patch("app.main.evaluate_startup_idea", side_effect=fake_eval):
+            res = client.post(
+                "/evaluate/stream",
+                json={"idea": "StreamX", "depth": "quick", "bypass_cache": True},
+                headers={"X-Gemini-Key": "g-hdr"},
+            )
+        self.assertEqual(res.status_code, 200)
+        self.assertIn("text/event-stream", res.headers.get("content-type", ""))
+        self.assertIn('"type": "progress"', res.text)
+        self.assertIn('"type": "complete"', res.text)
+        self.assertIn('"depth_used": "quick"', res.text)
 
 
 if __name__ == "__main__":

@@ -1,11 +1,16 @@
 from concurrent.futures import ThreadPoolExecutor
+import hashlib
 import html
 import json
 import math
 import os
+from pathlib import Path
 import re
+import tempfile
+import threading
 import time
 from typing import Any, Callable, Dict, List, Optional
+from urllib.parse import urlparse
 from dotenv import load_dotenv
 import requests
 
@@ -14,6 +19,9 @@ load_dotenv()
 GEMINI_MODEL = "gemini-2.5-flash"
 GEMINI_URL = f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent"
 SERPAPI_URL = "https://serpapi.com/search.json"
+SIGNALS_CACHE_TTL_SEC = 86400
+_CACHE_LOCK = threading.Lock()
+_MEMORY_SIGNAL_CACHE: Dict[str, Dict[str, Any]] = {}
 
 MARKET_SYSTEM_PROMPT = """You are an Institutional Market & Supply-Demand Research Analyst evaluating early-stage and growth startups across every sector (B2B SaaS, Marketplaces, Consumer Apps, AI/APIs, FinTech, Healthcare, Hardware, Commerce, Services).
 
@@ -73,6 +81,15 @@ RULES:
 - Ground every response in the evaluated venture dossier (product mechanism, market category, demand drivers, supply constraints, first rejection risk, and unit economics).
 - Explicitly separate facts observed in the dossier/search sources from estimates or new hypotheses.
 - When a founder proposes a pivot (new customer segment, pricing tier, supply model, or geography), trace second-order effects on Demand (WTP, CAC, sales cycle), Supply (fulfillment cost, capacity, margin), and Runway/LTV:CAC, and end with one concrete test or metric to validate the pivot."""
+
+QUICK_TRIAGE_SYSTEM_PROMPT = """You are VentureLens's Fast-Pass Venture Diligence Analyst. In a single crisp JSON response, evaluate the startup across Idea Comprehension, Demand-Supply Equilibrium, Unit Economics, Pre-Mortem Rejection Risk, and 3 low-cost validation tests.
+
+RULES:
+- First explain the idea in 2 plain-English sentences; if vague, state chosen reading and assumptions in `market_analysis.idea_understanding.key_assumptions`.
+- Derive bottom-up `tam/sam/som` in `market_analysis.market_summary.market_size` and mark claims cleanly in `evidence_notes` (no fabricated URLs).
+- Calibrate `financial_analysis.unit_economics_seed` to stage and business model.
+- Identify the single fatal `advisor.first_rejection_risk`, 3 <$500 Demand/Supply `advisor.validation_experiments`, and honest 0.0-10.0 `advisor.viability_assessment`.
+Return strictly valid JSON with top-level keys `market_analysis`, `financial_analysis`, and `advisor`."""
 
 
 def _gemini_generate(
@@ -157,6 +174,86 @@ def _extract_grounding_sources(resp: Any) -> List[Dict[str, str]]:
     return sources
 
 
+def _extract_usage(responses: List[Any]) -> Dict[str, int]:
+    prompt_t = 0
+    out_t = 0
+    total_t = 0
+    for resp in responses:
+        if not isinstance(resp, dict):
+            continue
+        meta = resp.get("usageMetadata")
+        if not isinstance(meta, dict):
+            continue
+        p = int(meta.get("promptTokenCount") or 0)
+        c = int(meta.get("candidatesTokenCount") or 0)
+        t = int(meta.get("totalTokenCount") or (p + c))
+        prompt_t += p
+        out_t += c
+        total_t += t
+    return {"prompt_tokens": prompt_t, "output_tokens": out_t, "total_tokens": total_t}
+
+
+def _cache_file_path() -> Path:
+    custom = (os.environ.get("VENTURELENS_CACHE_PATH") or "").strip()
+    return Path(custom) if custom else Path(tempfile.gettempdir()) / "venturelens_signals_cache.json"
+
+
+def clear_signals_cache() -> None:
+    """Clear both in-memory and on-disk search signal cache entries."""
+    with _CACHE_LOCK:
+        _MEMORY_SIGNAL_CACHE.clear()
+        path = _cache_file_path()
+        try:
+            if path.exists():
+                path.unlink()
+        except OSError:
+            pass
+
+
+def _signal_cache_key(*parts: str) -> str:
+    joined = "|".join((p or "").strip().lower() for p in parts)
+    return hashlib.sha256(joined.encode("utf-8")).hexdigest()
+
+
+def _load_cached_signals(key: str) -> Optional[Dict[str, Any]]:
+    now = time.time()
+    with _CACHE_LOCK:
+        entry = _MEMORY_SIGNAL_CACHE.get(key)
+        if isinstance(entry, dict) and now - float(entry.get("ts", 0)) < SIGNALS_CACHE_TTL_SEC:
+            return entry.get("data")
+        path = _cache_file_path()
+        if path.exists():
+            try:
+                disk = json.loads(path.read_text(encoding="utf-8"))
+                if isinstance(disk, dict):
+                    item = disk.get(key)
+                    if isinstance(item, dict) and now - float(item.get("ts", 0)) < SIGNALS_CACHE_TTL_SEC:
+                        _MEMORY_SIGNAL_CACHE[key] = item
+                        return item.get("data")
+            except (OSError, json.JSONDecodeError):
+                pass
+    return None
+
+
+def _store_cached_signals(key: str, data: Dict[str, Any]) -> None:
+    record = {"ts": time.time(), "data": data}
+    with _CACHE_LOCK:
+        _MEMORY_SIGNAL_CACHE[key] = record
+        path = _cache_file_path()
+        try:
+            existing: Dict[str, Any] = {}
+            if path.exists():
+                loaded = json.loads(path.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    now = time.time()
+                    existing = {k: v for k, v in loaded.items() if isinstance(v, dict) and now - float(v.get("ts", 0)) < SIGNALS_CACHE_TTL_SEC}
+            existing[key] = record
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps(existing, ensure_ascii=False), encoding="utf-8")
+        except (OSError, TypeError, ValueError):
+            pass
+
+
 def _short_query(text: str, max_words: int = 8) -> str:
     words = re.findall(r"[A-Za-z0-9\-]+", text or "")
     return " ".join(words[:max_words])
@@ -191,7 +288,11 @@ def search_competitors(query: str, num_results: int = 5, api_key: Optional[str] 
         return []
 
 
-def _gather_market_signals(context: Dict[str, Any], serpapi_key: Optional[str] = None) -> Dict[str, Any]:
+def _gather_market_signals(
+    context: Dict[str, Any],
+    serpapi_key: Optional[str] = None,
+    bypass_cache: bool = False,
+) -> Dict[str, Any]:
     load_dotenv()
     resolved_key = (serpapi_key or "").strip() or os.environ.get("SERPAPI_KEY")
     if not resolved_key:
@@ -200,6 +301,8 @@ def _gather_market_signals(context: Dict[str, Any], serpapi_key: Optional[str] =
             "trend_results": [],
             "pain_results": [],
             "use_gemini_grounding": True,
+            "from_cache": False,
+            "serpapi_calls": 0,
         }
 
     idea_q = _short_query(context.get("idea", ""), 8)
@@ -210,16 +313,36 @@ def _gather_market_signals(context: Dict[str, Any], serpapi_key: Optional[str] =
     trend_query = f"{idea_q} {market_q} market size demand trends".strip()
     pain_query = f"{comp_seed} reviews complaints fulfillment supply pricing".strip()
 
+    cache_key = _signal_cache_key(comp_query, trend_query, pain_query)
+    if not bypass_cache:
+        cached = _load_cached_signals(cache_key)
+        if isinstance(cached, dict):
+            return {
+                **cached,
+                "use_gemini_grounding": False,
+                "from_cache": True,
+                "serpapi_calls": 0,
+            }
+
     with ThreadPoolExecutor(max_workers=3) as pool:
         comp_fut = pool.submit(search_competitors, comp_query, 5, resolved_key)
         trend_fut = pool.submit(search_competitors, trend_query, 4, resolved_key)
         pain_fut = pool.submit(search_competitors, pain_query, 4, resolved_key)
-        return {
+        bundle = {
             "competitor_results": comp_fut.result(),
             "trend_results": trend_fut.result(),
             "pain_results": pain_fut.result(),
-            "use_gemini_grounding": False,
         }
+
+    if any(bundle.values()):
+        _store_cached_signals(cache_key, bundle)
+
+    return {
+        **bundle,
+        "use_gemini_grounding": False,
+        "from_cache": False,
+        "serpapi_calls": 3,
+    }
 
 
 def market_agent(context: Dict[str, Any], signals: Optional[Dict[str, Any]] = None, gemini_api_key: Optional[str] = None):
@@ -299,7 +422,93 @@ Include these JSON keys:
     )
 
 
+def _compact_market_summary(market_out: Any) -> Dict[str, Any]:
+    """Keep high-signal market, demand/supply, and competitor fields to cut synthesis token bloat."""
+    if not isinstance(market_out, dict):
+        return {}
+    ms = market_out.get("market_summary") if isinstance(market_out.get("market_summary"), dict) else {}
+    comps = market_out.get("competitors") if isinstance(market_out.get("competitors"), dict) else {}
+    return {
+        k: v
+        for k, v in {
+            "idea_understanding": market_out.get("idea_understanding"),
+            "demand_dynamics": market_out.get("demand_dynamics"),
+            "supply_dynamics": market_out.get("supply_dynamics"),
+            "demand_supply_balance": market_out.get("demand_supply_balance"),
+            "market_size": ms.get("market_size"),
+            "growth_potential": ms.get("growth_potential"),
+            "direct_competitors": (comps.get("direct_competitors") or [])[:5],
+            "error": market_out.get("error"),
+        }.items()
+        if v is not None
+    }
+
+
+def _compact_financial_summary(financial_out: Any) -> Dict[str, Any]:
+    """Keep unit economics seed, scenarios, supply costs, and breakeven anchors."""
+    if not isinstance(financial_out, dict):
+        return {}
+    return {
+        k: v
+        for k, v in {
+            "unit_economics_seed": financial_out.get("unit_economics_seed"),
+            "scenarios": financial_out.get("scenarios"),
+            "supply_side_economics": financial_out.get("supply_side_economics"),
+            "breakeven_analysis": financial_out.get("breakeven_analysis"),
+            "funding_requirements": financial_out.get("funding_requirements"),
+            "financial_risks": financial_out.get("financial_risks"),
+            "error": financial_out.get("error"),
+        }.items()
+        if v is not None
+    }
+
+
+def _quick_triage_agent(context: Dict[str, Any], gemini_api_key: Optional[str] = None):
+    prompt = f"""
+SINGLE-PASS QUICK TRIAGE. Return valid JSON only matching {{market_analysis, financial_analysis, advisor}}.
+
+STARTUP IDEA: {context['idea']}
+STAGE: {context.get('stage') or 'Not specified'}
+BUSINESS MODEL: {context.get('business_model') or 'Not specified'}
+TARGET MARKET: {context.get('target_market') or 'Not specified'}
+KNOWN COMPETITORS: {context.get('competitors') or 'None provided'}
+EXTRA CONTEXT: {context.get('extra_info') or 'None'}
+
+Required top-level JSON structure:
+1. market_analysis: {{
+   idea_understanding: {{plain_english_explanation, what_it_does, problem_solved, current_workaround, value_proposition, revenue_logic, market_category, sub_vertical, buyer_vs_user, why_now, key_assumptions (list)}},
+   demand_dynamics: {{demand_type, urgency, frequency, buying_triggers (list), willingness_to_pay_signal, substitutes (list), demand_risks (list)}},
+   supply_dynamics: {{fulfillment_mechanism, supply_sources (list), supplier_incentives_or_cogs, capacity_and_bottlenecks (list), cold_start_requirement}},
+   demand_supply_balance: {{primary_constraint (Demand-constrained|Supply-constrained|Two-sided cold start|Trust/Distribution-constrained), constraint_explanation, equilibrium_mechanism, unit_throughput_metric}},
+   market_summary: {{market_size: {{tam, sam, som, method, confidence}}, market_maturity, growth_potential}},
+   competitors: {{direct_competitors ([{{name, strengths, weaknesses}}]), indirect_competitors ([{{name, threat_level}}])}},
+   evidence_notes: {{estimated_by_model (list noting this was a quick single-pass estimate without live web search)}}
+}}
+2. financial_analysis: {{
+   scenarios: {{bear ({{year_1_revenue, key_driver}}), base ({{year_1_revenue, key_driver}}), bull ({{year_1_revenue, key_driver}})}},
+   unit_economics_seed: {{monthly_price (number), monthly_churn_pct (number), cac (number), gross_margin_pct (number), monthly_burn (number), starting_cash (number), new_customers_per_month (integer), pricing_rationale}},
+   supply_side_economics: {{variable_cogs_or_payout_structure, supply_acquisition_cost_estimate}},
+   breakeven_analysis: {{breakeven_month, breakeven_customers}}
+}}
+3. advisor: {{
+   executive_summary: {{venture_thesis, strategic_position}},
+   first_rejection_risk: {{primary_killer, why_it_kills, evidence_needed_to_disprove}},
+   validation_experiments: [3 items of {{experiment, side_tested (Demand|Supply|Both), target_metric, pass_threshold}}],
+   viability_assessment: {{viability_score (0.0-10.0), viability_label (High|Medium|Low), scoring_breakdown ({{market_opportunity, competitive_advantage, demand_supply_fit, financial_feasibility, execution_risk, market_timing}})}}
+}}
+"""
+    return _gemini_generate(
+        prompt,
+        json_mode=True,
+        use_google_search=False,
+        api_key=gemini_api_key,
+        system_instruction=QUICK_TRIAGE_SYSTEM_PROMPT,
+    )
+
+
 def advisor_agent(context: Dict[str, Any], gemini_api_key: Optional[str] = None):
+    market_compact = _compact_market_summary(context.get("market_out"))
+    financial_compact = _compact_financial_summary(context.get("financial_out"))
     prompt = f"""
 ROLE HANDOFF: Startup Advisor synthesizing market understanding, demand-supply balance, and unit economics into an IC-grade verdict. Return valid JSON only.
 
@@ -309,8 +518,8 @@ BUSINESS MODEL: {context.get('business_model') or 'Not specified'}
 TARGET MARKET: {context.get('target_market') or 'Not specified'}
 KNOWN COMPETITORS: {context.get('competitors') or 'None provided'}
 EXTRA CONTEXT: {context.get('extra_info') or 'None'}
-MARKET & DEMAND-SUPPLY ANALYSIS: {json.dumps(context.get('market_out', {}), ensure_ascii=False)}
-FINANCIAL ANALYSIS: {json.dumps(context.get('financial_out', {}), ensure_ascii=False)}
+MARKET & DEMAND-SUPPLY SUMMARY: {json.dumps(market_compact, ensure_ascii=False)}
+FINANCIAL SUMMARY: {json.dumps(financial_compact, ensure_ascii=False)}
 
 Include these JSON keys:
 1. executive_summary: {{venture_thesis, overall_assessment, key_opportunities, critical_challenges, strategic_position}}
@@ -490,8 +699,9 @@ def ask_followup(
         "business_model": report.get("business_model"),
         "viability_score": report.get("viability_score"),
         "first_rejection_risk": advisor.get("first_rejection_risk"),
-        "market_analysis": report.get("market_analysis"),
-        "financial_analysis": report.get("financial_analysis"),
+        "validation_experiments": advisor.get("validation_experiments"),
+        "market_summary": _compact_market_summary(report.get("market_analysis")),
+        "financial_summary": _compact_financial_summary(report.get("financial_analysis")),
     }
     recent = (history or [])[-6:]
     prompt = f"""
@@ -557,93 +767,262 @@ def merge_reports(market_out, financial_out, advisor_out, meta, sources=None):
     }
 
 
-def format_report_markdown(report: Dict[str, Any]) -> str:
-    """Render a compact Markdown report directly from the merged evaluation dict."""
+def _safe_http_url(url: Any) -> str:
+    raw = str(url or "").strip()
+    if not raw:
+        return ""
+    parsed = urlparse(raw)
+    if parsed.scheme.lower() in ("http", "https") and parsed.netloc:
+        return raw
+    return ""
+
+
+def _memo_fields(report: Dict[str, Any]) -> Dict[str, Any]:
+    """Normalize shared summary fields used across clean Markdown and HTML IC memo exports."""
     score = report.get("viability_score")
     score_str = f"{score}/10 ({report.get('viability_label') or 'Unlabeled'})" if score is not None else "N/A"
+    market = report.get("market_analysis") if isinstance(report.get("market_analysis"), dict) else {}
+    idea_u = market.get("idea_understanding") if isinstance(market.get("idea_understanding"), dict) else {}
+    ds_bal = market.get("demand_supply_balance") if isinstance(market.get("demand_supply_balance"), dict) else {}
+    ms = market.get("market_summary") if isinstance(market.get("market_summary"), dict) else {}
+    market_size = ms.get("market_size")
+    comps = market.get("competitors") if isinstance(market.get("competitors"), dict) else {}
+    direct_comps = comps.get("direct_competitors") if isinstance(comps.get("direct_competitors"), list) else []
+
+    fin = report.get("financial_analysis") if isinstance(report.get("financial_analysis"), dict) else {}
+    seed = extract_unit_economics_seed(report)
+    sim = compute_unit_economics(
+        monthly_price=seed["monthly_price"],
+        monthly_churn_pct=seed["monthly_churn_pct"],
+        cac=seed["cac"],
+        monthly_burn=seed["monthly_burn"],
+        starting_cash=seed["starting_cash"],
+        new_customers_per_month=seed["new_customers_per_month"],
+        gross_margin_pct=seed["gross_margin_pct"],
+    )
+
+    advisor = report.get("advisor") if isinstance(report.get("advisor"), dict) else {}
+    exec_sum = advisor.get("executive_summary") if isinstance(advisor.get("executive_summary"), dict) else {}
+    killer = advisor.get("first_rejection_risk") if isinstance(advisor.get("first_rejection_risk"), dict) else {}
+    experiments = advisor.get("validation_experiments") if isinstance(advisor.get("validation_experiments"), list) else []
+    viability = advisor.get("viability_assessment") if isinstance(advisor.get("viability_assessment"), dict) else {}
+    breakdown = viability.get("scoring_breakdown") if isinstance(viability.get("scoring_breakdown"), dict) else {}
+
+    sources = [
+        {"title": str(s.get("title") or link), "link": link}
+        for s in (report.get("sources") or [])
+        if isinstance(s, dict) and (link := _safe_http_url(s.get("link")))
+    ]
+    return {
+        "score_str": score_str,
+        "plain_english": idea_u.get("plain_english_explanation") or idea_u.get("what_it_does") or "",
+        "problem": idea_u.get("problem_solved") or "",
+        "thesis": exec_sum.get("venture_thesis") or exec_sum.get("overall_assessment") or "",
+        "ds_constraint": ds_bal.get("primary_constraint") or "",
+        "ds_explanation": ds_bal.get("constraint_explanation") or "",
+        "ds_throughput": ds_bal.get("unit_throughput_metric") or "",
+        "market_size": market_size,
+        "direct_comps": direct_comps,
+        "seed": seed,
+        "sim": sim,
+        "fin_rationale": fin.get("unit_economics_seed", {}).get("pricing_rationale") if isinstance(fin.get("unit_economics_seed"), dict) else "",
+        "killer": killer,
+        "experiments": experiments,
+        "breakdown": breakdown,
+        "sources": sources,
+    }
+
+
+def format_report_markdown(report: Dict[str, Any]) -> str:
+    """Render a clean, scannable Markdown IC memo without raw JSON blocks."""
+    m = _memo_fields(report)
     lines = [
-        "# Startup Idea Evaluation Report",
+        "# VentureLens Evaluation Report",
         f"- **Idea:** {report.get('idea', '')}",
         f"- **Stage / Model:** {report.get('stage') or 'Unspecified'} / {report.get('business_model') or 'Unspecified'}",
         f"- **Target Market:** {report.get('target_market') or 'Not specified'}",
-        f"- **Viability Score:** {score_str}",
-        "",
+        f"- **Viability Score:** {m['score_str']}",
     ]
+    if m["thesis"]:
+        lines += ["", "## Executive Thesis", str(m["thesis"])]
+    if m["plain_english"] or m["problem"]:
+        lines += ["", "## Idea Summary"]
+        if m["plain_english"]:
+            lines.append(f"- **What it does:** {m['plain_english']}")
+        if m["problem"]:
+            lines.append(f"- **Problem solved:** {m['problem']}")
+    if m["ds_constraint"] or m["ds_explanation"]:
+        lines += ["", "## Demand & Supply Balance"]
+        if m["ds_constraint"]:
+            lines.append(f"- **Binding Constraint:** {m['ds_constraint']}")
+        if m["ds_explanation"]:
+            lines.append(f"- **Equilibrium:** {m['ds_explanation']}")
+        if m["ds_throughput"]:
+            lines.append(f"- **Throughput Metric:** {m['ds_throughput']}")
 
-    advisor = report.get("advisor") or {}
-    if isinstance(advisor, dict) and advisor.get("first_rejection_risk"):
-        lines += ["## First Rejection Risk", json.dumps(advisor["first_rejection_risk"], indent=2), ""]
-    if isinstance(advisor, dict) and advisor.get("validation_experiments"):
-        lines += ["## Validation Experiments", json.dumps(advisor["validation_experiments"], indent=2), ""]
+    if m["breakdown"]:
+        lines += ["", "## Viability Breakdown"]
+        for k, v in m["breakdown"].items():
+            lines.append(f"- **{str(k).replace('_', ' ').title()}:** {v}/10")
 
-    for heading, key in (
-        ("Market Analysis", "market_analysis"),
-        ("Financial Analysis", "financial_analysis"),
-        ("Strategic Advisory", "advisor"),
-    ):
-        if report.get(key):
-            lines += [f"## {heading}", "```json", json.dumps(report[key], indent=2), "```", ""]
+    sim, seed = m["sim"], m["seed"]
+    lines += [
+        "",
+        "## Unit Economics Snapshot",
+        f"- **Price / Margin:** ${seed['monthly_price']:,.2f}/mo at {seed['gross_margin_pct']:.0f}% gross margin",
+        f"- **LTV : CAC:** {sim['ltv_cac_ratio']}x (LTV ${sim['ltv']:,.2f} / CAC ${seed['cac']:,.2f})",
+        f"- **Payback / Break-Even:** {sim['payback_months']} mo payback · {sim['breakeven_customers']} users",
+    ]
+    if isinstance(m["market_size"], dict):
+        ms = m["market_size"]
+        lines += ["", "## Market Size (Bottom-Up)", f"- **TAM:** {ms.get('tam', '—')} | **SAM:** {ms.get('sam', '—')} | **SOM:** {ms.get('som', '—')}"]
+    elif isinstance(m["market_size"], str) and m["market_size"].strip():
+        lines += ["", "## Market Size", f"- {m['market_size']}"]
 
-    if report.get("sources"):
-        lines.append("## Search Sources")
-        for s in report["sources"]:
-            lines.append(f"- [{s.get('title') or s.get('link')}]({s.get('link')})")
+    if m["killer"]:
+        lines += ["", "## First Rejection Risk"]
+        if m["killer"].get("primary_killer"):
+            lines.append(f"- **Primary Killer:** {m['killer']['primary_killer']}")
+        if m["killer"].get("why_it_kills"):
+            lines.append(f"- **Why It Kills:** {m['killer']['why_it_kills']}")
+        if m["killer"].get("evidence_needed_to_disprove"):
+            lines.append(f"- **Evidence to Disprove:** {m['killer']['evidence_needed_to_disprove']}")
+
+    if m["experiments"]:
+        lines += ["", "## Validation Playbook"]
+        for idx, exp in enumerate(m["experiments"], 1):
+            if isinstance(exp, dict):
+                side = f"[{exp['side_tested']}] " if exp.get("side_tested") else ""
+                bar = f" — Pass bar: {exp['pass_threshold']}" if exp.get("pass_threshold") else ""
+                lines.append(f"{idx}. {side}{exp.get('experiment', '')}{bar}")
+
+    if m["direct_comps"]:
+        lines += ["", "## Direct Competitors"]
+        for c in m["direct_comps"][:5]:
+            if isinstance(c, dict) and c.get("name"):
+                lines.append(f"- **{c['name']}** — Gap: {c.get('weaknesses') or c.get('strengths') or '—'}")
+
+    if m["sources"]:
+        lines += ["", "## Search Sources"]
+        for s in m["sources"]:
+            lines.append(f"- [{s['title']}]({s['link']})")
     return "\n".join(lines)
 
 
 def format_report_html(report: Dict[str, Any]) -> str:
-    """Render a self-contained print-ready HTML report using stdlib escaping."""
+    """Render a print-ready VentureLens IC memo HTML document using stdlib XSS escaping."""
     esc = html.escape
-    score = report.get("viability_score")
-    score_str = f"{score}/10 ({report.get('viability_label') or 'Unlabeled'})" if score is not None else "N/A"
-
-    advisor = report.get("advisor") if isinstance(report.get("advisor"), dict) else {}
-    viability = advisor.get("viability_assessment") if isinstance(advisor.get("viability_assessment"), dict) else {}
-    breakdown = viability.get("scoring_breakdown") if isinstance(viability.get("scoring_breakdown"), dict) else {}
+    m = _memo_fields(report)
+    sim, seed = m["sim"], m["seed"]
 
     subscore_rows = "".join(
-        f"<tr><td>{esc(str(k).replace('_', ' ').title())}</td><td>{esc(str(v))}/10</td></tr>"
-        for k, v in breakdown.items()
+        f"<tr><td>{esc(str(k).replace('_', ' ').title())}</td><td class='num'>{esc(str(v))}/10</td></tr>"
+        for k, v in m["breakdown"].items()
+    )
+    exp_items = "".join(
+        f"<li><strong>{esc(str(exp.get('side_tested') or 'Test'))}:</strong> {esc(str(exp.get('experiment') or ''))}"
+        + (f" <span class='tag'>Pass: {esc(str(exp['pass_threshold']))}</span>" if exp.get("pass_threshold") else "")
+        + "</li>"
+        for exp in m["experiments"]
+        if isinstance(exp, dict)
+    )
+    comp_rows = "".join(
+        f"<tr><td><strong>{esc(str(c.get('name') or ''))}</strong></td><td>{esc(str(c.get('strengths') or '—'))}</td><td>{esc(str(c.get('weaknesses') or '—'))}</td></tr>"
+        for c in m["direct_comps"][:5]
+        if isinstance(c, dict) and c.get("name")
     )
     source_items = "".join(
-        f'<li><a href="{esc(str(s.get("link", "")))}">{esc(str(s.get("title") or s.get("link") or ""))}</a></li>'
-        for s in (report.get("sources") or [])
+        f'<li><a href="{esc(s["link"])}" target="_blank" rel="noopener noreferrer">{esc(s["title"])}</a></li>'
+        for s in m["sources"]
     )
+    market_block = ""
+    if isinstance(m["market_size"], dict):
+        ms = m["market_size"]
+        market_block = (
+            f"<div class='kpis'>"
+            f"<div><span>TAM</span><strong>{esc(str(ms.get('tam') or '—'))}</strong></div>"
+            f"<div><span>SAM</span><strong>{esc(str(ms.get('sam') or '—'))}</strong></div>"
+            f"<div><span>SOM</span><strong>{esc(str(ms.get('som') or '—'))}</strong></div>"
+            f"</div>"
+            + (f"<p class='muted'>{esc(str(ms['method']))}</p>" if ms.get("method") else "")
+        )
+    elif isinstance(m["market_size"], str) and m["market_size"].strip():
+        market_block = f"<p>{esc(m['market_size'])}</p>"
+
+    killer_block = ""
+    if m["killer"]:
+        killer_block = (
+            f"<div class='risk'>"
+            f"<h2>First Rejection Risk</h2>"
+            f"<p class='risk-title'>{esc(str(m['killer'].get('primary_killer') or 'Unspecified'))}</p>"
+            f"<p>{esc(str(m['killer'].get('why_it_kills') or ''))}</p>"
+            + (
+                f"<p><strong>Evidence to disprove:</strong> {esc(str(m['killer']['evidence_needed_to_disprove']))}</p>"
+                if m["killer"].get("evidence_needed_to_disprove")
+                else ""
+            )
+            + "</div>"
+        )
 
     return f"""<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8" />
-<title>Startup Evaluation - {esc(str(report.get("idea", ""))[:60])}</title>
+<title>VentureLens Report - {esc(str(report.get("idea", ""))[:60])}</title>
 <style>
-  body {{ font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; max-width: 860px; margin: 2rem auto; padding: 0 1.25rem; color: #111; line-height: 1.5; }}
-  h1, h2 {{ border-bottom: 1px solid #e5e7eb; padding-bottom: 0.35rem; }}
-  .meta {{ background: #f8fafc; padding: 1rem; border-radius: 8px; border: 1px solid #e5e7eb; }}
-  table {{ width: 100%; border-collapse: collapse; margin: 1rem 0; }}
-  th, td {{ text-align: left; padding: 0.45rem 0.6rem; border-bottom: 1px solid #e5e7eb; }}
-  pre {{ background: #f8fafc; padding: 0.85rem; border-radius: 6px; overflow-x: auto; font-size: 0.85rem; }}
-  @media print {{ body {{ margin: 0; }} }}
+  :root {{ --ink: #0f172a; --muted: #475569; --brand: #0f766e; --line: #e2e8f0; --bg: #f8fafc; }}
+  * {{ box-sizing: border-box; }}
+  body {{ font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; max-width: 860px; margin: 2rem auto; padding: 0 1.5rem; color: var(--ink); line-height: 1.55; }}
+  .brand {{ display: flex; align-items: center; justify-content: space-between; border-bottom: 2px solid var(--brand); padding-bottom: 0.75rem; margin-bottom: 1.25rem; }}
+  .brand-id {{ display: flex; align-items: center; gap: 0.6rem; font-weight: 700; font-size: 1rem; }}
+  .score {{ background: #e6f4f1; color: var(--brand); padding: 0.35rem 0.75rem; border-radius: 999px; font-weight: 700; font-size: 0.9rem; }}
+  h1 {{ font-size: 1.55rem; margin: 0 0 0.75rem; }}
+  h2 {{ font-size: 1.05rem; margin: 1.4rem 0 0.5rem; border-bottom: 1px solid var(--line); padding-bottom: 0.25rem; }}
+  .meta, .risk {{ background: var(--bg); padding: 1rem 1.15rem; border-radius: 10px; border: 1px solid var(--line); margin: 0.75rem 0; }}
+  .risk {{ background: #fef2f2; border-color: #fecaca; }}
+  .risk-title {{ font-weight: 700; color: #991b1b; margin: 0.2rem 0; }}
+  .kpis {{ display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 0.75rem; margin: 0.75rem 0; }}
+  .kpis > div {{ background: var(--bg); border: 1px solid var(--line); border-radius: 8px; padding: 0.7rem; }}
+  .kpis span {{ display: block; font-size: 0.75rem; color: var(--muted); }}
+  .kpis strong {{ font-size: 1rem; }}
+  table {{ width: 100%; border-collapse: collapse; margin: 0.5rem 0; font-size: 0.9rem; }}
+  th, td {{ text-align: left; padding: 0.45rem 0.55rem; border-bottom: 1px solid var(--line); }}
+  td.num {{ text-align: right; font-weight: 600; }}
+  .tag {{ display: inline-block; background: #ecfdf5; color: #065f46; padding: 0.1rem 0.45rem; border-radius: 4px; font-size: 0.78rem; margin-left: 0.35rem; }}
+  .muted {{ color: var(--muted); font-size: 0.9rem; }}
+  @media print {{ body {{ margin: 0; padding: 0.5rem; }} }}
 </style>
 </head>
 <body>
-  <h1>Startup Idea Evaluation Report</h1>
+  <div class="brand">
+    <div class="brand-id">
+      <svg width="22" height="22" viewBox="0 0 256 256" fill="none" aria-hidden="true">
+        <path fill="#0F172A" d="M 78.87 40.9 A 100 100 0 0 1 177.13 40.9 L 128 126 Z"/>
+        <path fill="#0F766E" d="M 57.94 56.65 A 100 100 0 1 0 198.06 56.65 L 128 178 Z"/>
+      </svg>
+      <span>VentureLens IC Memo</span>
+    </div>
+    <div class="score">{esc(m["score_str"])}</div>
+  </div>
+  <h1>VentureLens Evaluation Report</h1>
   <div class="meta">
     <p><strong>Idea:</strong> {esc(str(report.get("idea", "")))}</p>
-    <p><strong>Stage / Model:</strong> {esc(str(report.get("stage") or "Unspecified"))} / {esc(str(report.get("business_model") or "Unspecified"))}</p>
-    <p><strong>Target Market:</strong> {esc(str(report.get("target_market") or "Not specified"))}</p>
-    <p><strong>Viability Score:</strong> {esc(score_str)}</p>
+    <p><strong>Stage / Model:</strong> {esc(str(report.get("stage") or "Unspecified"))} · {esc(str(report.get("business_model") or "Unspecified"))} · {esc(str(report.get("target_market") or "Target market unspecified"))}</p>
+    {f"<p><strong>Executive Thesis:</strong> {esc(str(m['thesis']))}</p>" if m["thesis"] else ""}
+    {f"<p><strong>Plain-English Summary:</strong> {esc(str(m['plain_english']))}</p>" if m["plain_english"] else ""}
   </div>
-  {f"<h2>Score Breakdown</h2><table><tr><th>Dimension</th><th>Score</th></tr>{subscore_rows}</table>" if subscore_rows else ""}
-  <h2>First Rejection Risk</h2>
-  <pre>{esc(json.dumps(advisor.get("first_rejection_risk", {}), indent=2))}</pre>
-  <h2>Validation Experiments</h2>
-  <pre>{esc(json.dumps(advisor.get("validation_experiments", []), indent=2))}</pre>
-  <h2>Market Analysis</h2>
-  <pre>{esc(json.dumps(report.get("market_analysis", {}), indent=2))}</pre>
-  <h2>Financial Analysis</h2>
-  <pre>{esc(json.dumps(report.get("financial_analysis", {}), indent=2))}</pre>
-  <h2>Advisor Report</h2>
-  <pre>{esc(json.dumps(advisor, indent=2))}</pre>
+  {f"<h2>Demand &amp; Supply Balance</h2><div class='meta'><p><strong>Constraint:</strong> {esc(str(m['ds_constraint'] or 'Unspecified'))}</p><p>{esc(str(m['ds_explanation']))}</p></div>" if (m["ds_constraint"] or m["ds_explanation"]) else ""}
+  <h2>Unit Economics Snapshot</h2>
+  <div class="kpis">
+    <div><span>LTV : CAC</span><strong>{esc(str(sim.get("ltv_cac_ratio") or "—"))}x</strong></div>
+    <div><span>CAC Payback</span><strong>{esc(str(sim.get("payback_months") or "—"))} mo</strong></div>
+    <div><span>Break-Even Users</span><strong>{esc(str(sim.get("breakeven_customers") or "—"))}</strong></div>
+  </div>
+  {f"<h2>Score Breakdown</h2><table><tr><th>Dimension</th><th style='text-align:right'>Score</th></tr>{subscore_rows}</table>" if subscore_rows else ""}
+  {killer_block}
+  {f"<h2>Validation Playbook</h2><ol>{exp_items}</ol>" if exp_items else ""}
+  {f"<h2>Market Size</h2>{market_block}" if market_block else ""}
+  {f"<h2>Direct Competitors</h2><table><tr><th>Competitor</th><th>Strengths</th><th>Gap / Weakness</th></tr>{comp_rows}</table>" if comp_rows else ""}
   {f"<h2>Search Sources</h2><ul>{source_items}</ul>" if source_items else ""}
 </body>
 </html>"""
@@ -664,6 +1043,9 @@ def evaluate_startup_idea(
     if not idea:
         raise ValueError("Startup idea description cannot be empty.")
 
+    depth = "quick" if str(payload.get("depth") or "").strip().lower() == "quick" else "deep"
+    bypass_cache = bool(payload.get("bypass_cache", False))
+
     meta = {
         "idea": idea,
         "stage": (payload.get("stage") or "").strip(),
@@ -674,8 +1056,36 @@ def evaluate_startup_idea(
         "timestamp": int(time.time()),
     }
 
-    _notify(on_progress, "search", "Gathering competitor, trend & customer-pain signals...")
-    signals = _gather_market_signals(meta, serpapi_key=serpapi_api_key)
+    if depth == "quick":
+        _notify(on_progress, "search", "Quick Triage: skipping live search to save API credits...")
+        _notify(on_progress, "analysis", "Running single-pass Market, Economics & Verdict analysis...")
+        quick_raw = _quick_triage_agent(meta, gemini_api_key=gemini_api_key)
+        quick_parsed = parse_gemini_response(quick_raw)
+        if "error" in quick_parsed and "market_analysis" not in quick_parsed:
+            market_parsed = {"error": quick_parsed["error"], "raw_response": quick_parsed.get("raw_response")}
+            financial_parsed = {"error": quick_parsed["error"]}
+            advisor_parsed = {"error": quick_parsed["error"]}
+        else:
+            market_parsed = quick_parsed.get("market_analysis") if isinstance(quick_parsed.get("market_analysis"), dict) else {}
+            financial_parsed = quick_parsed.get("financial_analysis") if isinstance(quick_parsed.get("financial_analysis"), dict) else {}
+            advisor_parsed = quick_parsed.get("advisor") if isinstance(quick_parsed.get("advisor"), dict) else {}
+
+        _notify(on_progress, "advisor", "Finalizing conviction score and next tests...")
+        report = merge_reports(market_parsed, financial_parsed, advisor_parsed, meta, sources=[])
+        report["evaluation_meta"] = {
+            "depth": "quick",
+            "cached_signals": False,
+            "gemini_calls": 1,
+            "serpapi_calls": 0,
+            **_extract_usage([quick_raw]),
+        }
+        _notify(on_progress, "done", "Quick Triage complete.")
+        return report
+
+    _notify(on_progress, "search", "Checking signal cache and gathering competitor signals...")
+    signals = _gather_market_signals(meta, serpapi_key=serpapi_api_key, bypass_cache=bypass_cache)
+    if signals.get("from_cache"):
+        _notify(on_progress, "search", "Reused cached web market signals ($0 SerpAPI spend).")
 
     _notify(on_progress, "analysis", "Running Market & Financial analysis in parallel...")
     with ThreadPoolExecutor(max_workers=2) as pool:
@@ -703,8 +1113,16 @@ def evaluate_startup_idea(
 
     _notify(on_progress, "advisor", "Synthesizing strategic verdict & validation experiments...")
     advisor_context = {**meta, "market_out": market_parsed, "financial_out": financial_parsed}
-    advisor_parsed = parse_gemini_response(advisor_agent(advisor_context, gemini_api_key=gemini_api_key))
+    advisor_raw = advisor_agent(advisor_context, gemini_api_key=gemini_api_key)
+    advisor_parsed = parse_gemini_response(advisor_raw)
 
     report = merge_reports(market_parsed, financial_parsed, advisor_parsed, meta, sources=sources)
+    report["evaluation_meta"] = {
+        "depth": "deep",
+        "cached_signals": bool(signals.get("from_cache")),
+        "gemini_calls": 3,
+        "serpapi_calls": int(signals.get("serpapi_calls", 0)),
+        **_extract_usage([market_raw, financial_raw, advisor_raw]),
+    }
     _notify(on_progress, "done", "Evaluation complete.")
     return report

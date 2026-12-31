@@ -10,8 +10,8 @@ from crew.agents import (
     format_report_markdown,
 )
 
-st.set_page_config(page_title="Startup Idea Evaluator", layout="wide")
-st.title("Startup Idea Evaluator")
+st.set_page_config(page_title="VentureLens", layout="wide")
+st.title("VentureLens")
 
 
 def render_dict_as_bullets(data, indent=0):

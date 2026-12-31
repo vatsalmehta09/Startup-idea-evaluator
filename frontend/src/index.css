@@ -5,8 +5,9 @@
 @custom-variant dark (&:where(.dark, .dark *, [data-theme="dark"], [data-theme="dark"] *));
 
 @theme inline {
-  --font-sans: "IBM Plex Sans", system-ui, -apple-system, sans-serif;
-  --font-heading: "IBM Plex Sans", system-ui, -apple-system, sans-serif;
+  --font-sans: "Geist Variable", "Geist", system-ui, -apple-system, sans-serif;
+  --font-heading: "Geist Variable", "Geist", system-ui, -apple-system, sans-serif;
+  --font-mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
   --color-background: var(--ground);
   --color-foreground: var(--text);
   --color-card: var(--surface);
@@ -25,70 +26,77 @@
   --color-border: var(--border);
   --color-input: var(--control);
   --color-ring: var(--brand);
-  --radius-sm: 4px;
-  --radius-md: 6px;
-  --radius-lg: 8px;
-  --radius-xl: 16px;
+  --radius-sm: 6px;
+  --radius-md: 10px;
+  --radius-lg: 14px;
+  --radius-xl: 14px;
 }
 
 :root {
   color-scheme: light;
-  --ground: #f5f7f9;
+  --ground: #f7f7f5;
+  --chrome: #ffffff;
   --surface: #ffffff;
-  --raised: #f4f6f8;
-  --active: #ebedee;
-  --border: #e8eaec;
-  --rule: #f0f1f2;
-  /* Input/control boundaries: >=3:1 on --surface (WCAG 1.4.11). */
-  --control: #8a8d91;
-  --text: #131416;
-  --muted: #5d5f60;
-  --faint: #676a6c;
-  --primary: #131416;
+  --raised: #f0f0ec;
+  --active: #e6e6e0;
+  --border: #deded7;
+  --rule: #ebebe5;
+  --control: #7e8289;
+  --text: #14161a;
+  --muted: #50565e;
+  --faint: #626a73;
+  --primary: #14161a;
   --primary-ink: #ffffff;
-  --brand: #1b6c80;
-  --positive: #1e7b4f;
-  --negative: #c4242a;
+  --brand: #1b4d8e;
+  --brand-hover: #163e73;
+  --brand-soft: #e8eff9;
+  --brand-ink: #1b4d8e;
+  --positive: #047857;
+  --negative: #b91c1c;
   --warning: #92400e;
-  --warning-border: #fde68a;
-  --pill-positive-bg: #dcfae5;
-  --pill-positive-ink: #04250e;
-  --pill-negative-bg: #ffedea;
-  --pill-negative-ink: #831c1e;
-  --pill-warning-bg: #fffbeb;
-  --pill-warning-ink: #92400e;
-  --pill-neutral-bg: #ebedee;
-  --pill-neutral-ink: #353736;
-  --radius: 0.5rem;
+  --pill-positive-bg: #e6f4ef;
+  --pill-positive-ink: #065f46;
+  --pill-negative-bg: #fee2e2;
+  --pill-negative-ink: #991b1b;
+  --pill-warning-bg: #fef3c7;
+  --pill-warning-ink: #78350f;
+  --pill-neutral-bg: #eaeae4;
+  --pill-neutral-ink: #343941;
+  --shadow-popover: 0 10px 28px -8px rgba(20, 22, 26, 0.14), 0 2px 6px -1px rgba(20, 22, 26, 0.06);
+  --radius: 0.625rem;
 }
 
 :root[data-theme="dark"] {
   color-scheme: dark;
-  --ground: #09090b;
-  --surface: #121214;
-  --raised: #1b1b1e;
-  --active: #232327;
-  --border: #242428;
-  --rule: #1e1e22;
-  --control: #6b6b73;
-  --text: #f4f4f5;
-  --muted: #a1a1aa;
-  --faint: #8e8e93;
-  --primary: #f4f4f5;
-  --primary-ink: #111113;
-  --brand: #38a3b8;
-  --positive: #4ade80;
-  --negative: #fb7185;
+  --ground: #101215;
+  --chrome: #16191e;
+  --surface: #16191e;
+  --raised: #1d2128;
+  --active: #252a33;
+  --border: #272d37;
+  --rule: #1f242d;
+  --control: #68707d;
+  --text: #eceef2;
+  --muted: #9ba3ae;
+  --faint: #828b97;
+  --primary: #eceef2;
+  --primary-ink: #101215;
+  --brand: #7aa8ff;
+  --brand-hover: #9bc0ff;
+  --brand-soft: #182336;
+  --brand-ink: #93b8ff;
+  --positive: #34d399;
+  --negative: #f87171;
   --warning: #fbbf24;
-  --warning-border: #523e18;
-  --pill-positive-bg: #12291d;
-  --pill-positive-ink: #4ade80;
-  --pill-negative-bg: #2e1619;
-  --pill-negative-ink: #fb7185;
-  --pill-warning-bg: #292010;
-  --pill-warning-ink: #fbbf24;
-  --pill-neutral-bg: #232327;
-  --pill-neutral-ink: #e4e4e7;
+  --pill-positive-bg: #132922;
+  --pill-positive-ink: #6ee7b7;
+  --pill-negative-bg: #31191b;
+  --pill-negative-ink: #fca5a5;
+  --pill-warning-bg: #2d2212;
+  --pill-warning-ink: #fcd34d;
+  --pill-neutral-bg: #232832;
+  --pill-neutral-ink: #cbd2dc;
+  --shadow-popover: 0 14px 36px -8px rgba(0, 0, 0, 0.55), 0 2px 8px -1px rgba(0, 0, 0, 0.35);
 }
 
 @layer base {
@@ -98,35 +106,194 @@
     box-sizing: border-box;
   }
 
+  html {
+    scroll-padding-block-start: 7.25rem;
+  }
+
+  @media (min-width: 640px) {
+    html {
+      scroll-padding-block-start: 4.5rem;
+    }
+  }
+
+  html,
   body {
     margin: 0;
+    overflow-x: clip;
     background: var(--ground);
     color: var(--text);
-    font-family: "IBM Plex Sans", system-ui, -apple-system, sans-serif;
-    font-size: 14px;
-    line-height: 20px;
+    font-family: var(--font-sans);
+    font-size: 0.875rem;
+    line-height: 1.5;
     -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+    caret-color: var(--brand);
+    scrollbar-color: var(--control) transparent;
+    scrollbar-width: thin;
+  }
+
+  ::selection {
+    background: var(--brand-soft);
+    color: var(--text);
+  }
+
+  h1,
+  h2,
+  h3,
+  .font-display {
+    font-family: var(--font-heading);
+    letter-spacing: -0.024em;
+    text-wrap: balance;
+  }
+
+  p {
+    text-wrap: pretty;
+  }
+
+  a {
+    text-underline-position: from-font;
+    text-underline-offset: 3px;
   }
 
   :focus-visible {
     outline: 2px solid var(--brand);
     outline-offset: 2px;
+    transition: none;
   }
+
+  /* Strip browser spinner arrows inside compact numeric composite fields */
+  input[type="number"]::-webkit-inner-spin-button,
+  input[type="number"]::-webkit-outer-spin-button {
+    -webkit-appearance: none;
+    margin: 0;
+  }
+  input[type="number"] {
+    -moz-appearance: textfield;
+    appearance: textfield;
+  }
+}
+
+.skip-link {
+  position: fixed;
+  inset-block-start: 8px;
+  inset-inline-start: 8px;
+  z-index: 60;
+  transform: translateY(-160%);
+  border-radius: 6px;
+  background: var(--primary);
+  color: var(--primary-ink);
+  padding: 8px 14px;
+  font-size: 0.8125rem;
+  font-weight: 600;
+  text-decoration: none;
+}
+
+.skip-link:focus-visible {
+  transform: translateY(0);
 }
 
 .tabular {
   font-variant-numeric: tabular-nums;
 }
 
-.id-tag {
-  font-family: "IBM Plex Mono", ui-monospace, monospace;
+.mono {
+  font-family: var(--font-mono);
+}
+
+/* Flat hairline sheet — declares elevation once (border only) */
+.vl-sheet {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 14px;
+}
+
+/* Tonal recess inside a sheet — zero duplicate border box */
+.vl-plane {
+  background: var(--raised);
+  border-radius: 10px;
+}
+
+/* Floating overlay — declares elevation once (shadow + quiet edge) */
+.vl-popover {
+  background: var(--surface);
+  border: 1px solid var(--rule);
+  box-shadow: var(--shadow-popover);
+}
+
+/* Composite numeric input with internal prefix/suffix so stacked rows share one edge */
+.vl-input-group {
+  display: inline-flex;
+  align-items: center;
+  height: 2rem;
+  border: 1px solid var(--control);
+  border-radius: 6px;
+  background: var(--surface);
+  overflow: hidden;
+  transition: border-color 140ms cubic-bezier(0.2, 0, 0, 1);
+}
+
+.vl-input-group:focus-within {
+  outline: 2px solid var(--brand);
+  outline-offset: 1px;
+  border-color: var(--brand);
+}
+
+.vl-input-group input {
+  width: 100%;
+  height: 100%;
+  border: 0;
+  background: transparent;
+  padding-inline: 0.375rem;
+  font-variant-numeric: tabular-nums;
+  font-weight: 500;
+  color: var(--text);
+  outline: none;
+}
+
+.vl-scroll {
+  overscroll-behavior: contain;
+}
+
+.vl-hairline-t {
+  border-top: 1px solid var(--rule);
+}
+
+.vl-hairline-b {
+  border-bottom: 1px solid var(--rule);
+}
+
+.vl-press {
+  -webkit-tap-highlight-color: transparent;
+  transition-property: transform, opacity, background-color, border-color, color;
+  transition-duration: 140ms;
+  transition-timing-function: cubic-bezier(0.2, 0, 0, 1);
+}
+
+.vl-press:active:not(:disabled) {
+  transform: scale(0.96);
+}
+
+.theme-switching *,
+.theme-switching *::before,
+.theme-switching *::after {
+  transition: none !important;
 }
 
 @media (prefers-reduced-motion: reduce) {
+  html {
+    scroll-behavior: auto !important;
+  }
   *,
   *::before,
   *::after {
     transition-duration: 0.01ms !important;
     animation-duration: 0.01ms !important;
+  }
+}
+
+@media (prefers-contrast: more) {
+  .vl-sheet,
+  .vl-popover {
+    border-color: var(--control);
   }
 }

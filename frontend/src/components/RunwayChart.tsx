@@ -1,19 +1,28 @@
-import { useState, type KeyboardEvent, type PointerEvent } from "react";
+import { useId, useState, type KeyboardEvent, type PointerEvent } from "react";
 import type { UnitEconPoint } from "@/types";
 
 interface RunwayChartProps {
   data: UnitEconPoint[];
   dataKey: "cash_balance" | "mrr";
   height?: number;
+  cashflowPositiveMonth?: number | null;
+  runwayMonths?: number | null;
 }
 
-export function RunwayChart({ data, dataKey, height = 220 }: RunwayChartProps) {
+export function RunwayChart({
+  data,
+  dataKey,
+  height = 248,
+  cashflowPositiveMonth,
+  runwayMonths,
+}: RunwayChartProps) {
   const [hoverIdx, setHoverIdx] = useState<number | null>(null);
+  const gradId = useId();
   if (!data.length) return null;
 
   const W = 680;
   const H = height;
-  const pad = { top: 14, right: 16, bottom: 26, left: 54 };
+  const pad = { top: 20, right: 16, bottom: 26, left: 60 };
   const plotW = W - pad.left - pad.right;
   const plotH = H - pad.top - pad.bottom;
 
@@ -44,17 +53,25 @@ export function RunwayChart({ data, dataKey, height = 220 }: RunwayChartProps) {
   const fmtTick = (v: number) => {
     const abs = Math.abs(v);
     const sign = v < 0 ? "-" : "";
+    if (abs >= 1_000_000) return `${sign}$${(abs / 1_000_000).toFixed(1)}M`;
     if (abs >= 1000) return `${sign}$${Math.round(abs / 1000)}k`;
     return `${sign}$${Math.round(abs)}`;
   };
 
-  const active = hoverIdx !== null ? data[hoverIdx] : null;
-  const activeX = hoverIdx !== null ? xFor(hoverIdx) : 0;
-  const activeY = active ? yFor(active[dataKey]) : 0;
-  const seriesName = dataKey === "cash_balance" ? "cash balance" : "monthly revenue";
   const last = data.length - 1;
+  const displayIdx = hoverIdx ?? last;
+  const active = data[displayIdx];
+  const activeX = hoverIdx !== null ? xFor(hoverIdx) : null;
+  const activeY = hoverIdx !== null ? yFor(data[hoverIdx][dataKey]) : null;
+  const seriesName = dataKey === "cash_balance" ? "cash balance" : "monthly recurring revenue";
 
-  // Pointer events cover mouse, pen and touch; map the pointer x back into viewBox space.
+  const breakevenIdx =
+    cashflowPositiveMonth && cashflowPositiveMonth >= 1 && cashflowPositiveMonth <= data.length
+      ? cashflowPositiveMonth - 1
+      : null;
+  const depletionIdx =
+    runwayMonths && runwayMonths >= 1 && runwayMonths <= data.length ? runwayMonths - 1 : null;
+
   const pickFromPointer = (e: PointerEvent<SVGSVGElement>) => {
     const rect = e.currentTarget.getBoundingClientRect();
     const x = ((e.clientX - rect.left) / rect.width) * W;
@@ -63,112 +80,183 @@ export function RunwayChart({ data, dataKey, height = 220 }: RunwayChartProps) {
   };
 
   const onKeyDown = (e: KeyboardEvent<SVGSVGElement>) => {
-    const moves: Record<string, number> = { ArrowLeft: -1, ArrowRight: 1, Home: -Infinity, End: Infinity };
+    const moves: Record<string, number> = {
+      ArrowLeft: -1,
+      ArrowRight: 1,
+      Home: -Infinity,
+      End: Infinity,
+    };
     if (!(e.key in moves)) return;
     e.preventDefault();
     setHoverIdx((prev) => Math.max(0, Math.min(last, (prev ?? last) + moves[e.key])));
   };
 
   return (
-    <div className="relative w-full">
-      <svg
-        viewBox={`0 0 ${W} ${H}`}
-        className="h-auto w-full select-none"
-        style={{ touchAction: "pan-y" }}
-        role="img"
-        tabIndex={0}
-        aria-label={`24-month ${seriesName} trajectory, ending at $${data[last][dataKey].toLocaleString()}. Use left and right arrow keys to read each month.`}
-        onPointerMove={pickFromPointer}
-        onPointerDown={pickFromPointer}
-        onPointerLeave={(e) => e.pointerType === "mouse" && setHoverIdx(null)}
-        onFocus={() => setHoverIdx((prev) => prev ?? last)}
-        onBlur={() => setHoverIdx(null)}
-        onKeyDown={onKeyDown}
-      >
-        {yTicks.map((tv, i) => {
-          const y = yFor(tv);
-          return (
-            <g key={i}>
+    <div className="space-y-3">
+      {/* HTML readout strip stays crisp >= 12px at every viewport including 360px mobile */}
+      <div className="vl-plane flex flex-wrap items-center justify-between gap-2 px-3.5 py-2 text-[12.5px]">
+        <div className="flex items-center gap-2">
+          <span className="mono font-medium text-[var(--brand)]">M{active.month}</span>
+          <span className="tabular font-semibold text-[var(--text)]">
+            ${active[dataKey].toLocaleString()}
+          </span>
+          <span className="text-[var(--muted)]">{seriesName}</span>
+        </div>
+        <div className="tabular flex items-center gap-3 text-[12px] text-[var(--muted)]">
+          <span>{Math.round(active.active_customers)} active users</span>
+          <span className={active.net_cashflow >= 0 ? "text-[var(--positive)]" : "text-[var(--negative)]"}>
+            Net{" "}
+            {active.net_cashflow >= 0
+              ? `+$${active.net_cashflow.toLocaleString()}`
+              : `-$${Math.abs(active.net_cashflow).toLocaleString()}`}
+            /mo
+          </span>
+        </div>
+      </div>
+
+      <div className="relative w-full">
+        <svg
+          viewBox={`0 0 ${W} ${H}`}
+          className="h-auto w-full select-none"
+          style={{ touchAction: "pan-y" }}
+          role="img"
+          tabIndex={0}
+          aria-label={`24-month ${seriesName} chart, ending at $${data[last][dataKey].toLocaleString()}. Scrub or use left and right arrow keys to inspect any month.`}
+          onPointerMove={pickFromPointer}
+          onPointerDown={pickFromPointer}
+          onPointerLeave={(e) => e.pointerType === "mouse" && setHoverIdx(null)}
+          onFocus={() => setHoverIdx((prev) => prev ?? last)}
+          onBlur={() => setHoverIdx(null)}
+          onKeyDown={onKeyDown}
+        >
+          <defs>
+            <linearGradient id={gradId} x1="0" y1="0" x2="0" y2="1">
+              <stop offset="0%" stopColor="var(--brand)" stopOpacity="0.2" />
+              <stop offset="100%" stopColor="var(--brand)" stopOpacity="0.01" />
+            </linearGradient>
+          </defs>
+
+          {yTicks.map((tv, i) => {
+            const y = yFor(tv);
+            return (
+              <g key={i}>
+                <line
+                  x1={pad.left}
+                  x2={W - pad.right}
+                  y1={y}
+                  y2={y}
+                  stroke={tv === 0 ? "var(--control)" : "var(--rule)"}
+                  strokeWidth={tv === 0 ? 1.25 : 1}
+                  strokeOpacity={tv === 0 ? 0.55 : 1}
+                />
+                <text
+                  x={pad.left - 8}
+                  y={y + 4}
+                  textAnchor="end"
+                  fill="var(--muted)"
+                  fontSize="12"
+                  style={{ fontVariantNumeric: "tabular-nums" }}
+                >
+                  {fmtTick(tv)}
+                </text>
+              </g>
+            );
+          })}
+
+          {xTickIndices.map((idx) => (
+            <text
+              key={idx}
+              x={xFor(idx)}
+              y={H - 6}
+              textAnchor="middle"
+              fill="var(--muted)"
+              fontSize="12"
+            >
+              M{data[idx].month}
+            </text>
+          ))}
+
+          {breakevenIdx !== null && (
+            <g>
               <line
-                x1={pad.left}
-                x2={W - pad.right}
-                y1={y}
-                y2={y}
-                stroke={tv === 0 ? "var(--border)" : "var(--rule)"}
-                strokeWidth={tv === 0 ? 1.5 : 1}
+                x1={xFor(breakevenIdx)}
+                x2={xFor(breakevenIdx)}
+                y1={pad.top}
+                y2={H - pad.bottom}
+                stroke="var(--positive)"
+                strokeDasharray="3 3"
+                strokeOpacity="0.7"
               />
               <text
-                x={pad.left - 8}
-                y={y + 4}
-                textAnchor="end"
-                fill="var(--muted)"
+                x={Math.min(W - 88, xFor(breakevenIdx) + 6)}
+                y={pad.top + 11}
+                fill="var(--positive)"
                 fontSize="11.5"
-                style={{ fontVariantNumeric: "tabular-nums" }}
+                fontWeight="600"
               >
-                {fmtTick(tv)}
+                Net + M{cashflowPositiveMonth}
               </text>
             </g>
-          );
-        })}
+          )}
 
-        {xTickIndices.map((idx) => (
-          <text
-            key={idx}
-            x={xFor(idx)}
-            y={H - 6}
-            textAnchor="middle"
-            fill="var(--muted)"
-            fontSize="11.5"
-          >
-            M{data[idx].month}
-          </text>
-        ))}
-
-        <path d={areaPath} fill="var(--brand)" fillOpacity="0.12" />
-        <polyline
-          fill="none"
-          stroke="var(--brand)"
-          strokeWidth="2"
-          strokeLinejoin="round"
-          strokeLinecap="round"
-          points={linePts}
-        />
-
-        {active && (
-          <g>
-            <line
-              x1={activeX}
-              x2={activeX}
-              y1={pad.top}
-              y2={H - pad.bottom}
-              stroke="var(--control)"
-              strokeDasharray="3 3"
-            />
-            <circle cx={activeX} cy={activeY} r="4" fill="var(--brand)" stroke="var(--surface)" strokeWidth="1.5" />
-            <g
-              transform={`translate(${Math.min(W - 134, Math.max(pad.left + 4, activeX - 60))}, ${Math.max(
-                4,
-                activeY - 34
-              )})`}
-            >
-              <rect width="124" height="24" rx="5" fill="var(--primary)" />
+          {depletionIdx !== null && dataKey === "cash_balance" && (
+            <g>
+              <line
+                x1={xFor(depletionIdx)}
+                x2={xFor(depletionIdx)}
+                y1={pad.top}
+                y2={H - pad.bottom}
+                stroke="var(--negative)"
+                strokeDasharray="3 3"
+                strokeOpacity="0.7"
+              />
               <text
-                x="62"
-                y="16"
-                textAnchor="middle"
-                fill="var(--primary-ink)"
+                x={Math.min(W - 92, xFor(depletionIdx) + 6)}
+                y={pad.top + 26}
+                fill="var(--negative)"
                 fontSize="11.5"
-                style={{ fontVariantNumeric: "tabular-nums" }}
+                fontWeight="600"
               >
-                M{active.month}: ${active[dataKey].toLocaleString()}
+                Cash 0 M{runwayMonths}
               </text>
             </g>
-          </g>
-        )}
-      </svg>
-      <p className="sr-only" aria-live="polite">
-        {active ? `Month ${active.month}: $${active[dataKey].toLocaleString()} ${seriesName}` : ""}
-      </p>
+          )}
+
+          <path d={areaPath} fill={`url(#${gradId})`} />
+          <polyline
+            fill="none"
+            stroke="var(--brand)"
+            strokeWidth="2.4"
+            strokeLinejoin="round"
+            strokeLinecap="round"
+            points={linePts}
+          />
+
+          {activeX !== null && activeY !== null && (
+            <g>
+              <line
+                x1={activeX}
+                x2={activeX}
+                y1={pad.top}
+                y2={H - pad.bottom}
+                stroke="var(--control)"
+                strokeDasharray="3 3"
+              />
+              <circle
+                cx={activeX}
+                cy={activeY}
+                r="4.5"
+                fill="var(--brand)"
+                stroke="var(--surface)"
+                strokeWidth="2"
+              />
+            </g>
+          )}
+        </svg>
+        <p className="sr-only" aria-live="polite">
+          {`Month ${active.month}: $${active[dataKey].toLocaleString()} ${seriesName}, ${Math.round(active.active_customers)} active users`}
+        </p>
+      </div>
     </div>
   );
 }

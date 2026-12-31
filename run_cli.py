@@ -5,7 +5,7 @@ from crew.agents import evaluate_startup_idea, format_report_html, format_report
 
 
 def _prompt_payload():
-    print("--- Startup Idea Evaluator CLI ---")
+    print("--- VentureLens CLI ---")
     idea = input("Idea description: ").strip()
     stage = input("Stage (Idea / MVP / Early Revenue, optional): ").strip()
     business_model = input("Business model (e.g. B2B SaaS, optional): ").strip()

@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" role="img" aria-labelledby="t-sym-col">
+  <title id="t-sym-col">VentureLens symbol</title>
+  <g id="symbol">
+    <path fill="#14161A" d="M 78.87 40.9 A 100 100 0 0 1 177.13 40.9 L 128 126 Z"/>
+    <path fill="#1B4D8E" d="M 57.94 56.65 A 100 100 0 1 0 198.06 56.65 L 128 178 Z"/>
+  </g>
+</svg>
